@@ -85,6 +85,13 @@ resources:
 | `auth_operator_reconcile_duration_seconds` | Histogram | `controller` | Wall-clock duration of each reconciliation. |
 | `auth_operator_reconcile_errors_total` | Counter | `controller`, `error_type` | Error count categorised by type: `api`, `validation`, `internal`. |
 
+The `controller` label is one of `RoleDefinition`, `BindDefinition`,
+`RoleBindingTerminator`, `WebhookAuthorizer`, `RBACPolicy`,
+`RestrictedBindDefinition`, `RestrictedRoleDefinition` and `NamespaceStatus`.
+For `NamespaceStatus`, `result` is `requeue` while a namespace is Pending,
+`degraded` while it is Failed and `skipped` for namespaces without the owner
+label, terminating namespaces and deleted namespaces.
+
 ### RBAC Resource Operations
 
 | Metric | Type | Labels | Description |
@@ -124,7 +131,7 @@ resources:
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `auth_operator_webhook_requests_total` | Counter | `webhook`, `operation`, `result` | Total webhook admission requests. `webhook`: `namespace_validator`, `namespace_mutator`. `operation`: `CREATE`, `UPDATE`, `DELETE`. `result`: `allowed`, `denied`, `errored`. |
+| `auth_operator_webhook_requests_total` | Counter | `webhook`, `operation`, `result` | Total webhook admission requests. `webhook`: `namespace_validator`, `namespace_mutator`, `pod_deletion_guard`. `operation`: `CREATE`, `UPDATE`, `DELETE`. `result`: `allowed`, `denied`, `errored`. |
 
 ### WebhookAuthorizer (Authorization Webhook)
 

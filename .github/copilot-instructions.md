@@ -29,7 +29,7 @@ make helm                # Sync CRDs to Helm chart
 
 ### Pre-Commit Validation (Run Before Every PR)
 ```bash
-go mod tidy              # CI verifies this
+go -C api mod tidy && go mod tidy  # CI verifies both modules
 make manifests generate  # Regenerate CRDs/DeepCopy
 make lint                # golangci-lint
 make test                # Unit tests
@@ -41,13 +41,13 @@ git diff --exit-code     # Verify no uncommitted generated changes
 | Check | Command | Workflow |
 |-------|---------|----------|
 | Lint | `golangci-lint run --timeout 10m` | ci.yml |
-| Vet | `go vet ./...` | ci.yml |
-| go.mod tidy | `go mod tidy && git diff --exit-code go.mod go.sum` | ci.yml |
+| Vet | `go vet ./... && go -C api vet ./...` | ci.yml |
+| go.mod tidy | `go -C api mod tidy && go mod tidy && git diff --exit-code go.mod go.sum api/go.mod api/go.sum` | ci.yml |
 | Unit Tests | `make test` (envtest K8s from `KIND_K8S_VERSION`) | ci.yml, e2e.yml |
 | Build | `go build -v -o bin/auth-operator ./main.go` | ci.yml |
 | Docker | `docker build -t auth-operator:test .` | ci.yml |
 | Helm Lint | `helm lint chart/auth-operator --strict` | ci.yml |
-| Security | `govulncheck ./...` | ci.yml |
+| Security | Advisory: govulncheck, gosec, Trivy, dependency review; dependency license audit blocks | security-scan.yml, ci.yml, release.yml |
 | REUSE | License headers in all files | reuse-compliance.yml |
 
 ### E2E Testing (Requires kind + Docker)
@@ -68,6 +68,7 @@ cmd/
   root.go                            # CLI setup, scheme registration
   controller.go                      # Controller manager init
   webhook.go                         # Webhook server init
+api/                                 # Separate Go module (github.com/telekom/auth-operator/api); never imports root packages
 api/authorization/v1alpha1/
   roledefinition_types.go            # RoleDefinition CRD schema
   binddefinition_types.go            # BindDefinition CRD schema
@@ -75,7 +76,6 @@ api/authorization/v1alpha1/
   rbacpolicy_types.go                # RBACPolicy CRD schema
   restrictedbinddefinition_types.go  # RestrictedBindDefinition CRD schema
   restrictedroledefinition_types.go  # RestrictedRoleDefinition CRD schema
-  *_webhook.go                       # Validation webhooks
   conditions.go                      # Condition type definitions
   groupversion_info.go               # API group registration
   zz_generated.deepcopy.go           # AUTO-GENERATED (never edit)
@@ -85,10 +85,12 @@ internal/controller/authorization/
   rbacpolicy_controller.go           # RBACPolicy reconciliation
   restrictedbinddefinition_controller.go  # RestrictedBindDefinition reconciliation
   restrictedroledefinition_controller.go  # RestrictedRoleDefinition reconciliation
+  namespace_status_controller.go     # AuthOperatorRoleBindingsReady namespace condition
   restricted_helpers.go              # Shared helpers for restricted CRDs
   *_helpers.go                       # Controller helpers
 internal/webhook/
   authorization/                     # Webhook handlers
+    v1alpha1/                        # CRD validation webhooks (*_webhook.go)
 pkg/
   conditions/                        # Condition management utilities
   discovery/                         # API resource discovery & tracking
@@ -325,6 +327,7 @@ Do not pass raw logger instances across helper boundaries when `ctx` is availabl
 | `--rbacpolicy-concurrency` | Max concurrent RBACPolicy reconciliations | `5` |
 | `--restrictedbinddefinition-concurrency` | Max concurrent RestrictedBindDefinition reconciliations | `5` |
 | `--restrictedroledefinition-concurrency` | Max concurrent RestrictedRoleDefinition reconciliations | `5` |
+| `--namespacestatus-concurrency` | Max concurrent reconciliations of the `AuthOperatorRoleBindingsReady` namespace condition | `1` |
 | `--cache-sync-timeout` | Timeout for waiting for CRDs to become available | `2m0s` |
 | `--graceful-shutdown-timeout` | Timeout for graceful shutdown of the manager | `30s` |
 | `--wait-for-crds` | Wait for required CRDs before starting controllers | `true` |
@@ -342,8 +345,13 @@ Do not pass raw logger instances across helper boundaries when `ctx` is availabl
 | `--cert-rotation-secret-name` | Secret name for the rotated certificate | `""` |
 | `--cert-rotation-mutating-webhook` | Mutating webhook names to patch with CA bundle | `[]` |
 | `--cert-rotation-validating-webhook` | Validating webhook names to patch with CA bundle | `[]` |
+| `--webhook-ca-validity` | Lifetime of a generated webhook CA; not a provided CA | `87600h0m0s` |
+| `--webhook-cert-validity` | Lifetime of the webhook serving certificate | `8760h0m0s` |
+| `--webhook-cert-renew-before` | Renew the CA and serving certificate this long before expiry | `2160h0m0s` |
+| `--webhook-cert-check-interval` | How often the cert rotator checks the certificates | `12h0m0s` |
 | `--tdg-migration` | Enable legacy namespace ownership migration mode | `false` |
 | `--capi-operator-update-bypass` | Allow capi-operator-manager to skip BindDefinition authorization for Namespace UPDATE requests; protected-label validation still runs | `false` |
+| `--strict-sa-namespace-ownership` | On Namespace CREATE, ServiceAccounts with BindDefinition namespace grants do not inherit hosting-namespace ownership; `false` restores the previous inheritance. Transitional, may be removed in a future release | `true` |
 | `--authorize-rate-limit` | Per-subject sustained requests/second per pod; zero disables limiting, enabled rates must be finite and at most `1e9` | `0` |
 | `--authorize-rate-burst` | Burst size for authorize endpoint rate limiter | `200` |
 | `--authorize-auth-token-file` | Bearer-token file required by `/authorize` callers | `""` |
@@ -353,7 +361,7 @@ Do not pass raw logger instances across helper boundaries when `ctx` is availabl
 
 | Issue | Solution |
 |-------|----------|
-| "go.mod is not tidy" in CI | Run `go mod tidy` before committing |
+| "go.mod is not tidy" in CI | Run `go -C api mod tidy && go mod tidy` before committing |
 | "Generated code out of date" | Run `make manifests generate` and commit |
 | Envtest failures | Run `make envtest && $(LOCALBIN)/setup-envtest use ${KIND_K8S_VERSION#v} --bin-dir ./bin` |
 | Helm CRD sync | Run `make helm` after modifying CRDs |

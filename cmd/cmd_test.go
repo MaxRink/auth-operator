@@ -8,13 +8,24 @@ Copyright © 2026 Deutsche Telekom AG.
 package cmd
 
 import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	clienttesting "k8s.io/client-go/testing"
+
+	authorizationv1alpha1 "github.com/telekom/auth-operator/api/authorization/v1alpha1"
 )
 
 func TestSensitivePattern(t *testing.T) {
@@ -127,6 +138,8 @@ func TestControllerCmdFlagValidation(t *testing.T) {
 		{"restrictedbinddefinition negative", map[string]int{"--restrictedbinddefinition-concurrency": -1}, true},
 		{"restrictedroledefinition positive", map[string]int{"--restrictedroledefinition-concurrency": 5}, false},
 		{"restrictedroledefinition negative", map[string]int{"--restrictedroledefinition-concurrency": -1}, true},
+		{"namespacestatus zero (disabled)", map[string]int{"--namespacestatus-concurrency": 0}, false},
+		{"namespacestatus negative", map[string]int{"--namespacestatus-concurrency": -1}, true},
 		{"all six flags positive", map[string]int{
 			"--binddefinition-concurrency":           5,
 			"--roledefinition-concurrency":           5,
@@ -170,6 +183,77 @@ func TestValidateTrackerIntervals(t *testing.T) {
 			if (err != nil) != tt.expectError {
 				t.Errorf("validateTrackerIntervals(%v, %v): expected error=%v, got %v",
 					tt.syncInterval, tt.resyncInterval, tt.expectError, err)
+			}
+		})
+	}
+}
+
+func TestValidateEmergencyNamespaceTenant(t *testing.T) {
+	for tenant, valid := range map[string]bool{
+		"": true, "team-a": true, "Team_a.1": true,
+		"team a": false, "-team": false, "team/a": false, strings.Repeat("a", 64): false,
+	} {
+		if err := validateEmergencyNamespaceTenant(tenant); (err == nil) != valid {
+			t.Errorf("validateEmergencyNamespaceTenant(%q) = %v, want valid=%v", tenant, err, valid)
+		}
+	}
+}
+
+func TestPodDeletionGuardConfigValidate(t *testing.T) {
+	valid := podDeletionGuardConfig{Enabled: true, Namespace: "kube-system", Name: "target", NodeKey: "node", UserKey: "user"}
+	tests := []struct {
+		name    string
+		mutate  func(*podDeletionGuardConfig)
+		wantErr bool
+	}{
+		{name: "valid", mutate: func(*podDeletionGuardConfig) {}},
+		{name: "disabled skips validation", mutate: func(c *podDeletionGuardConfig) { *c = podDeletionGuardConfig{} }},
+		{name: "missing name", mutate: func(c *podDeletionGuardConfig) { c.Name = "" }, wantErr: true},
+		{name: "invalid namespace", mutate: func(c *podDeletionGuardConfig) { c.Namespace = "Kube_System" }, wantErr: true},
+		{name: "invalid key", mutate: func(c *podDeletionGuardConfig) { c.NodeKey = "a/b" }, wantErr: true},
+		{name: "same keys", mutate: func(c *podDeletionGuardConfig) { c.UserKey = "node" }, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := valid
+			tt.mutate(&c)
+			if err := c.validate(); (err != nil) != tt.wantErr {
+				t.Fatalf("validate() = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestPodDeletionGuardConfigCases checks the cases the chart test renders
+// (chart/auth-operator/testdata/pod-deletion-guard-config-cases.json): the
+// chart must render exactly the configurations validate() accepts.
+func TestPodDeletionGuardConfigCases(t *testing.T) {
+	raw, err := os.ReadFile("../chart/auth-operator/testdata/pod-deletion-guard-config-cases.json")
+	if err != nil {
+		t.Fatalf("read cases: %v", err)
+	}
+	var cases []struct {
+		Name      string  `json:"name"`
+		Namespace *string `json:"namespace"`
+		ConfigMap *string `json:"configMap"`
+		NodeKey   *string `json:"nodeKey"`
+		UserKey   *string `json:"userKey"`
+		Valid     bool    `json:"valid"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("parse cases: %v", err)
+	}
+	for _, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			// The chart's defaults.
+			cfg := podDeletionGuardConfig{Enabled: true, Namespace: "kube-system", Name: "target", NodeKey: "node", UserKey: "user"}
+			for field, value := range map[*string]*string{&cfg.Namespace: c.Namespace, &cfg.Name: c.ConfigMap, &cfg.NodeKey: c.NodeKey, &cfg.UserKey: c.UserKey} {
+				if value != nil {
+					*field = *value
+				}
+			}
+			if err := cfg.validate(); (err == nil) != c.Valid {
+				t.Fatalf("validate() = %v, want valid=%v", err, c.Valid)
 			}
 		})
 	}
@@ -292,6 +376,7 @@ func TestControllerCmdFlags(t *testing.T) {
 		"rbacpolicy-concurrency",
 		"restrictedbinddefinition-concurrency",
 		"restrictedroledefinition-concurrency",
+		"namespacestatus-concurrency",
 		"cache-sync-timeout",
 		"graceful-shutdown-timeout",
 		"wait-for-crds",
@@ -341,6 +426,9 @@ func TestWebhookCmdFlags(t *testing.T) {
 		"cert-rotation-validating-webhook",
 		"tdg-migration",
 		"capi-operator-update-bypass",
+		"strict-sa-namespace-ownership",
+		"emergency-namespace-tenant",
+		"emergency-namespace-cross-tenant",
 		"authorize-rate-limit",
 		"authorize-rate-burst",
 		"authorize-auth-token-file",
@@ -362,6 +450,8 @@ func TestRootCmdPersistentFlags(t *testing.T) {
 	expectedFlags := []string{
 		"namespace",
 		"verbosity",
+		"log-format",
+		"log-level",
 		"health-probe-bind-address",
 		"metrics-bind-address",
 		"metrics-secure",
@@ -372,6 +462,10 @@ func TestRootCmdPersistentFlags(t *testing.T) {
 		if f == nil {
 			t.Errorf("expected persistent flag %q not found on root command", name)
 		}
+	}
+
+	if flags.ShorthandLookup("v") == nil {
+		t.Error("expected -v shorthand for --verbosity on root command")
 	}
 
 	// Verify metrics-secure defaults to false.
@@ -393,6 +487,7 @@ func TestFlagDefaults(t *testing.T) {
 		{"controller", "rbacpolicy-concurrency", "5"},
 		{"controller", "restrictedbinddefinition-concurrency", "5"},
 		{"controller", "restrictedroledefinition-concurrency", "5"},
+		{"controller", "namespacestatus-concurrency", "1"},
 		{"controller", "leader-elect", "true"},
 		{"controller", "wait-for-crds", "true"},
 		{"controller", "cache-sync-timeout", "2m0s"},
@@ -405,11 +500,21 @@ func TestFlagDefaults(t *testing.T) {
 		{"webhook", "disable-cert-rotation", "false"},
 		{"webhook", "tdg-migration", "false"},
 		{"webhook", "capi-operator-update-bypass", "false"},
+		{"webhook", "strict-sa-namespace-ownership", "true"},
+		{"webhook", "emergency-namespace-tenant", ""},
+		{"webhook", "emergency-namespace-cross-tenant", "false"},
 		{"webhook", "authorize-rate-limit", "0"},
 		{"webhook", "authorize-rate-burst", "200"},
 		{"webhook", "authorize-auth-token-file", ""},
 		{"webhook", "allow-unauthenticated-authorize", "false"},
+		{"webhook", "disable-authorize-request-checks", "false"},
+		{"webhook", "webhook-tls-go-defaults", "false"},
 		{"webhook", "binddefinition-namespace-selector-label-group", "[t-caas.telekom.com]"},
+		// cert-controller's defaults, unchanged from before the flags existed.
+		{"webhook", "webhook-ca-validity", "87600h0m0s"},
+		{"webhook", "webhook-cert-validity", "8760h0m0s"},
+		{"webhook", "webhook-cert-renew-before", "2160h0m0s"},
+		{"webhook", "webhook-cert-check-interval", "12h0m0s"},
 	}
 
 	for _, tt := range tests {
@@ -433,4 +538,117 @@ func TestFlagDefaults(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWebhookCmdRejectsInvalidCertLifetimes checks that the webhook command
+// fails before creating the manager when the cert rotator lifetimes are
+// inconsistent.
+func TestWebhookCmdRejectsInvalidCertLifetimes(t *testing.T) {
+	flags := webhookCmd.Flags()
+	for name, value := range map[string]string{
+		"cert-rotation-secret-name": "auth-operator-webhook-certs",
+		"cert-rotation-dns-name":    "auth-operator-webhook-service.ns.svc",
+		"certs-dir":                 t.TempDir(),
+		// Below the default 90-day renew-before.
+		"webhook-cert-validity": "720h",
+	} {
+		def := flags.Lookup(name).DefValue
+		if err := flags.Set(name, value); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = flags.Set(name, def) })
+	}
+	oldNamespace := namespace
+	namespace = "ns"
+	t.Cleanup(func() { namespace = oldNamespace })
+
+	err := webhookCmd.RunE(webhookCmd, nil)
+	if err == nil || !strings.Contains(err.Error(), "renew before 2160h0m0s must be less than certificate validity 720h0m0s") {
+		t.Fatalf("RunE() error = %v, want the cert rotation Validate error", err)
+	}
+}
+
+func TestWebhookTLSOpts(t *testing.T) {
+	if opts := webhookTLSOpts(true); len(opts) != 0 {
+		t.Fatalf("expected no TLS options with Go defaults, got %d", len(opts))
+	}
+
+	cfg := &tls.Config{}
+	for _, opt := range webhookTLSOpts(false) {
+		opt(cfg)
+	}
+	if cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("MinVersion = %x, want TLS 1.2", cfg.MinVersion)
+	}
+	if len(cfg.CipherSuites) == 0 {
+		t.Fatal("expected pinned cipher suites")
+	}
+	for _, id := range cfg.CipherSuites {
+		name := tls.CipherSuiteName(id)
+		aead := strings.Contains(name, "_GCM_") || strings.Contains(name, "CHACHA20_POLY1305")
+		if !strings.HasPrefix(name, "TLS_ECDHE_") || !aead {
+			t.Errorf("cipher suite %s is not ECDHE with AES-GCM or ChaCha20-Poly1305", name)
+		}
+	}
+}
+
+func fakeDiscoveryWith(groupVersionPresent bool, kinds ...string) *fakediscovery.FakeDiscovery {
+	fake := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{}}
+	if groupVersionPresent {
+		list := &metav1.APIResourceList{GroupVersion: authorizationv1alpha1.GroupVersion.String()}
+		for _, kind := range kinds {
+			list.APIResources = append(list.APIResources, metav1.APIResource{Kind: kind})
+		}
+		fake.Resources = []*metav1.APIResourceList{list}
+	}
+	return fake
+}
+
+func TestRestrictedBindingAPIsInstalled(t *testing.T) {
+	failing := fakeDiscoveryWith(true)
+	failing.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("discovery unavailable")
+	})
+
+	tests := []struct {
+		name      string
+		discovery *fakediscovery.FakeDiscovery
+		want      bool
+		wantErr   bool
+	}{
+		// The restricted controllers may be disabled while the CRDs are installed.
+		{name: "both CRDs installed", discovery: fakeDiscoveryWith(true, "BindDefinition", "RBACPolicy", "RestrictedBindDefinition"), want: true},
+		{name: "RestrictedBindDefinition CRD missing", discovery: fakeDiscoveryWith(true, "BindDefinition", "RBACPolicy")},
+		{name: "API group not served", discovery: fakeDiscoveryWith(false)},
+		{name: "discovery error", discovery: failing, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := restrictedBindingAPIsInstalled(tt.discovery)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("installed = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRestartWhenRestrictedAPIsAppear(t *testing.T) {
+	t.Run("restarts once the APIs are served", func(t *testing.T) {
+		installed := fakeDiscoveryWith(true, "RBACPolicy", "RestrictedBindDefinition")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := restartWhenRestrictedAPIsAppear(installed, time.Millisecond)(ctx); !errors.Is(err, errRestrictedAPIsAppeared) {
+			t.Fatalf("err = %v, want %v", err, errRestrictedAPIsAppeared)
+		}
+	})
+	t.Run("keeps running while the APIs are missing", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if err := restartWhenRestrictedAPIsAppear(fakeDiscoveryWith(false), time.Millisecond)(ctx); err != nil {
+			t.Fatalf("err = %v, want nil after the context ends", err)
+		}
+	})
 }

@@ -32,6 +32,7 @@ A Kubernetes operator for managing dynamic RBAC through Custom Resource Definiti
 - [Quick Start](#quick-start)
 - [Configuration](#configuration)
 - [CRD Reference](#crd-reference)
+  - [Go API module](#go-api-module)
 - [Architecture](#architecture)
 - [Development](#development)
 - [Additional Documentation](#additional-documentation)
@@ -61,6 +62,9 @@ helm install auth-operator oci://ghcr.io/telekom/charts/auth-operator \
 > **Note:** Published charts use `image.digest` for immutable, digest-pinned images by default. If digest is empty, falls back to `image.tag`, then `Chart.AppVersion`. See [values.yaml](./chart/auth-operator/values.yaml) for details.
 
 For configuration options, see the [Helm Chart README](./chart/auth-operator/README.md).
+
+Release images and charts are signed with cosign. To verify them before
+installing, see [Verify Release Signatures](docs/operator-guide.md#verify-release-signatures).
 
 ### Using Kustomize
 
@@ -262,6 +266,33 @@ authorizers in its chain.
 
 ---
 
+### Go API module
+
+The CRD Go types (`api/authorization/v1alpha1`) and their generated
+ApplyConfigurations are a separate Go module, so consumers don't inherit the
+operator's dependencies:
+
+```sh
+go get github.com/telekom/auth-operator/api@vX.Y.Z
+```
+
+The release workflow tags `api/vX.Y.Z` on the commit of every release tag
+`vX.Y.Z`. The module is available from the first release after it was split
+out; until then use `github.com/telekom/auth-operator/api@main` (a
+pseudo-version).
+
+If you switch from importing `github.com/telekom/auth-operator/api/...`
+through the root module, upgrade the root module requirement to a version
+that no longer contains `api/`, or drop it. Otherwise both modules provide the
+same packages and Go reports `ambiguous import`.
+
+The root module `github.com/telekom/auth-operator` is not meant to be
+imported by other modules: its `go.mod` requires the api module as `v0.0.0`
+and builds against `./api` through a `replace`, which Go ignores in
+dependencies. Import the api module instead.
+
+---
+
 ## Architecture
 
 ```mermaid
@@ -361,6 +392,7 @@ For detailed development instructions, see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **[Protected Namespaces](./docs/operator-guide.md#protected-namespaces-canonical-access-classification)** — Canonical access classification, selector contract, lifecycle, and upgrade guidance
 - **[Operator Guide](./docs/operator-guide.md)** — Installation, configuration, HA, upgrades, and day-to-day operations
 - **[Debugging Guide](./docs/debugging-guide.md)** — Troubleshooting, diagnostics, and log analysis
+- **[Logging Reference](./docs/logging-reference.md)** — Log levels, messages, fields, JSON format and PII
 - **[Metrics and Alerting](./docs/metrics-and-alerting.md)** — Prometheus metrics and recommended alert rules
 
 ### Reference

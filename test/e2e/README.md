@@ -44,7 +44,7 @@ dedicated release with `namespaceAdmission.enabled=true` and
 Impersonated users and ServiceAccounts exercise the deployed webhooks on the
 Kind API server, covering single-value add-on pins and broad-selector rejection,
 namespace CREATE/UPDATE and RoleBinding isolation, exact ServiceAccount
-inheritance, invalid ownership shapes, label immutability, migration-only
+inheritance (denied until an administrator sets the inherit annotation), invalid ownership shapes, label immutability, migration-only
 non-platform reclassification, and add-on/third-party deletion parity.
 
 To run only these specs on an isolated Kind cluster:
@@ -57,6 +57,60 @@ KIND_CLUSTER=auth-operator-e2e-addon IMG=auth-operator:e2e-test \
 make kind-delete KIND_CLUSTER_NAME=auth-operator-e2e-addon
 ```
 
+### Namespace RoleBindings readiness gate
+
+`namespace_status_e2e_test.go` runs in the **E2E Helm Tests** CI job through
+the `helm` label filter. It installs a dedicated release with chart defaults
+and covers the `AuthOperatorRoleBindingsReady` condition end to end:
+
+- Pending while the ClusterRole referenced by a selecting BindDefinition is
+  missing, then ready for `kubectl wait --for=condition=AuthOperatorRoleBindingsReady`,
+  after which the bound subject can create a Secret; both transitions are
+  recorded as events in `default`.
+- `AuthOperatorRoleBindingsNotRequired`, and no condition without the owner label.
+- Back to Pending when a referenced ClusterRole is deleted, and Pending (not
+  Failed) while a `missing-role-policy: error` BindDefinition is stalled with
+  `MissingRoleRefs`.
+- RestrictedBindDefinitions: counted only inside their RBACPolicy `appliesTo`
+  scope, Failed (with a `Warning` event) while one in scope violates its policy,
+  and re-evaluated when the policy scope changes. Pending while one skips a
+  ServiceAccount subject that does not exist yet.
+- Namespaced `roleRefs` follow Role creation and deletion; label changes that
+  deselect or reselect the namespace and deleting the selecting definition are
+  re-evaluated.
+- An aggregated ClusterRole counts only once kube-controller-manager copied the
+  fragment rules: the subject has access as soon as the namespace is Reconciled.
+- Two definitions that generate the same RoleBinding name with different roles
+  report Failed until one is deleted.
+- A terminating namespace keeps its last condition while its RoleBindings are
+  deleted.
+- `auth_operator_reconcile_total` reports the `requeue`, `degraded`, `success`
+  and `skipped` results of the `NamespaceStatus` controller.
+- Removing the owner label removes the condition even when another field
+  manager co-owns it, and keeps other conditions.
+- Flux (label `flux`): installs source-, kustomize- and notification-controller from
+  the pinned Flux release (`E2E_FLUX_INSTALL_URL`, verified against
+  `E2E_FLUX_INSTALL_SHA256`) and serves the sources from an in-cluster OCI
+  registry. A Kustomization that creates the namespace with the documented
+  `healthCheckExprs` stays in progress, and a dependent Kustomization that
+  impersonates the tenant ServiceAccount does not apply, until the ClusterRole
+  exists. A namespace selected by a failing RestrictedBindDefinition fails its
+  Kustomization early (`failed early due to stalled resources`), well before
+  the timeout.
+- `controller.namespaceStatusConcurrency=0` stops reporting, and
+  `hack/remove-namespace-rolebindings-condition.sh` (also with `DRY_RUN=true`)
+  removes only the stale condition.
+
+To run only these specs on an isolated Kind cluster:
+
+```bash
+make kind-create kind-load-image KIND_CLUSTER_NAME=auth-operator-e2e-nsstatus
+KIND_CLUSTER=auth-operator-e2e-nsstatus IMG=auth-operator:e2e-test \
+  go test -tags=e2e ./test/e2e -v -ginkgo.v \
+  -ginkgo.label-filter=namespace-status -timeout=20m
+make kind-delete KIND_CLUSTER_NAME=auth-operator-e2e-nsstatus
+```
+
 ```
 test/e2e/
 ├── README.md                    # This file
@@ -65,6 +119,10 @@ test/e2e/
 ├── crd_e2e_test.go             # CRD functionality (dev/kustomize)
 ├── helm_e2e_test.go            # Helm chart installation
 ├── addon_namespace_e2e_test.go # Add-on ownership admission and RBAC isolation
+├── namespace_status_e2e_test.go # AuthOperatorRoleBindingsReady namespace gate
+├── authorize_hardening_e2e_test.go # /authorize request checks, webhook TLS pinning and opt-outs
+├── emergency_namespace_scope_e2e_test.go # Emergency namespace tenant scope, cross-tenant opt-out
+├── serviceaccount_namespace_ownership_e2e_test.go # Strict SA namespace ownership, opt-outs, annotation guard
 ├── creator_tracking_e2e_test.go # Native creator and contributor tracking
 ├── creator_tracking_support_test.go # Test webhook and exact cleanup
 ├── dev_e2e_test.go             # Dev overlay deployment
@@ -133,6 +191,8 @@ Tests are organized using Ginkgo labels for selective execution:
 | `ha` | High availability tests | Multi-node (auth-operator-e2e-ha-multi) |
 | `leader-election` | Leader election tests | Multi-node (auth-operator-e2e-ha-multi) |
 | `kustomize` | Kustomize validation (no cluster) | N/A |
+| `authorization-chain` | API-server authorization chain | Dedicated (`run-authorization-chain.sh`) |
+| `provided-ca` | Webhook CA from Helm values, staged CA rotation | Dedicated (`PROVIDED_CA=true run-authorization-chain.sh`) |
 
 ---
 
@@ -141,10 +201,10 @@ Tests are organized using Ginkgo labels for selective execution:
 Before running e2e tests, ensure you have:
 
 - **Docker**: Running and accessible
-- **Go**: 1.26.9 or later
+- **Go**: 1.26.10 or later
 - **kubectl**: Compatible with Kubernetes 1.28+
-- **Kind**: v0.32.0 or later
-- **Helm**: v4.2.3 or later
+- **Kind**: v0.33.0 or later
+- **Helm**: v4.3.1 or later
 - **kustomize**: v5.0.0 or later (optional, can be installed via Make)
 
 The creator-tracking full targets run on Linux, including an OrbStack Linux
@@ -170,7 +230,7 @@ Go and kubectl required). This creates a **new** uniquely named kind cluster,
 builds and loads the current image (including with the Docker Buildx container
 driver), configures kube-apiserver with structured `Node, RBAC, Webhook`
 authorization, disabled webhook decision caching and `NoOpinion` failure policy, installs
-the chart, and runs only the `authorization-chain` Ginkgo label. During kind
+the chart, and runs the `authorization-chain` Ginkgo label without `provided-ca`. During kind
 bootstrap, kubeadm's default Node/RBAC authorizers remain active so its admin
 binding can be created before the webhook exists; after chart readiness, the
 runner switches the API-server static pod to the mounted structured config.
@@ -191,6 +251,19 @@ checks normal RBAC authorization, negative authorization cases, opt-out denial
 and revocation both during termination and after actual deletion.
 CI runs this script in its own job (not merely the E2E compile check). The
 existing direct `/authorize` handler E2E remains a separate test.
+
+`PROVIDED_CA=true bash test/e2e/run-authorization-chain.sh` runs the
+`provided-ca` label instead, in the CI job "E2E Provided Webhook CA". The
+script generates two CAs before it creates the cluster, configures the API
+server to trust both for `/authorize`, and installs the chart with the first
+CA in `webhookServer.certificateAuthority` and two webhook replicas. The test
+checks that the rotator keeps the CA and issues the serving certificate with
+it, that every admission webhook's `caBundle` is the CA, and that both
+replicas serve a certificate from it; it then sends an admission and an
+`/authorize` request. Finally it trusts the second CA through
+`additionalTrustedCertificates`, rotates to it with the first one in
+`additionalTrustedCertificates`, sends admission requests during the whole
+rotation and fails on any TLS error, and drops the first CA.
 
 ### Run All Tests (Recommended for CI)
 

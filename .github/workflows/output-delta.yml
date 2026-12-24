@@ -5,42 +5,104 @@
 name: Output Delta
 
 on:
+  # No path filter: Output Delta Comment runs on completion of this workflow
+  # and must post a comment for every PR. The changes job skips the
+  # comparison when no output-delta input changed.
   pull_request:
     branches: [main]
-    paths:
-      - '.dockerignore'
-      - 'Dockerfile'
-      - 'Makefile'
-      - 'api/**'
-      - 'cmd/**'
-      - 'chart/auth-operator/templates/**'
-      - 'chart/auth-operator/values.schema.json'
-      - 'chart/auth-operator/values.yaml'
-      - 'config/**'
-      - 'hack/**'
-      - 'internal/**'
-      - 'pkg/**'
-      - '.github/actions/**'
-      - '.github/workflows/output-delta.yml'
-      - '.github/workflows/output-delta-comment.yml'
-      - 'go.mod'
-      - 'go.sum'
-      - 'main.go'
-      - 'versions.env'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  # run_id outside PRs: runs on main, tags and dispatches never share a group,
+  # so none of them is queued behind or cancelled by another.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   BASELINE_CLUSTER: output-delta-baseline
   CANDIDATE_CLUSTER: output-delta-pr
 
 jobs:
+  changes:
+    name: Detect Output Delta Inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      is_applicable: ${{ steps.files.outputs.is_applicable }}
+    steps:
+      - name: Check changed files
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PR_NUMBER}" ]; then
+            echo "is_applicable=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! changed_files="$(gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)')"; then
+            echo "::warning::Could not list PR files; running Output Delta."
+            echo "is_applicable=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Keep in sync with is_output_delta_file in output-delta-comment.yml.
+          is_applicable=false
+          while IFS= read -r file; do
+            case "$file" in
+              .dockerignore|Dockerfile|Makefile|go.mod|go.sum|main.go|versions.env|\
+              api/*|cmd/*|config/*|hack/*|internal/*|pkg/*|\
+              chart/auth-operator/templates/*|chart/auth-operator/values.schema.json|chart/auth-operator/values.yaml|\
+              .github/actions/*|.github/workflows/output-delta.yml|.github/workflows/output-delta-comment.yml)
+                is_applicable=true
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+          echo "is_applicable=${is_applicable}" >> "$GITHUB_OUTPUT"
+
+  # Fail-fast gate for the candidate job, the only one that builds PR code:
+  # it starts once the PR passes go vet (~2 minutes).
+  preflight:
+    name: Preflight (go vet)
+    needs: changes
+    if: needs.changes.outputs.is_applicable == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Vet
+        run: go vet ./...
+
   trusted-baseline:
-    name: Trusted Baseline Outputs
+    name: Trusted Baseline Outputs (${{ matrix.source }})
+    needs: changes
+    if: needs.changes.outputs.is_applicable == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Not gated on preflight: the baselines build only trusted main and tag
+    # code, and gating them would add the ~2 minute preflight to the slowest
+    # leg of this workflow.
+    # The main and latest-tag baselines each take ~12 minutes, so they run on
+    # separate clusters in parallel. Only the tag leg sets the job outputs.
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [main, tag]
     outputs:
       latest_tag: ${{ steps.latest-tag.outputs.tag }}
       tag_success: ${{ steps.tag-output.outputs.tag_success }}
@@ -274,6 +336,7 @@ jobs:
           chmod +x /tmp/apply-output-delta-samples.sh
 
       - name: Generate outputs from main branch
+        if: matrix.source == 'main'
         id: main-output
         run: |
           set -euo pipefail
@@ -360,6 +423,7 @@ jobs:
           kubectl wait --for=delete pod -l control-plane=webhook-server -n auth-operator-system --timeout=180s 2>/dev/null || true
 
       - name: Get latest release tag
+        if: matrix.source == 'tag'
         id: latest-tag
         run: |
           set -euo pipefail
@@ -453,6 +517,7 @@ jobs:
           echo "::notice::Skipping latest-tag in-step cleanup; the baseline kind cluster is deleted after artifacts are uploaded."
 
       - name: Upload main output
+        if: matrix.source == 'main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: output-delta-main-output
@@ -473,7 +538,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: output-delta-trusted-controller-logs
+          name: output-delta-trusted-controller-logs-${{ matrix.source }}
           path: /tmp/controller-logs/
           retention-days: 7
           if-no-files-found: warn
@@ -486,6 +551,7 @@ jobs:
     name: Candidate PR Outputs
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    needs: preflight
     outputs:
       has_errors: ${{ steps.extract-errors.outputs.has_errors }}
     steps:
@@ -735,21 +801,11 @@ jobs:
           GOBIN="$trusted_bin" go install "sigs.k8s.io/kustomize/kustomize/v5@${kustomize_version}"
           kustomize="$trusted_bin/kustomize"
 
-          go_version="$(grep -E '^toolchain go' "$pr_dir/go.mod" | sed 's/toolchain go//' || true)"
-          if [ -z "$go_version" ]; then
-            go_version="$(grep -E '^go [0-9]' "$pr_dir/go.mod" | awk '{print $2}')"
-          fi
-          if [[ ! "$go_version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
-            echo "::error::Invalid Go version from PR go.mod: $go_version"
-            exit 1
-          fi
-
           # Build the candidate image from the PR Dockerfile so its pinned
-          # toolchain digest stays in sync with the PR's go.mod requirement.
+          # golang tag and digest match the PR's go.mod requirement.
           # The trusted main checkout remains the source for kustomize and
           # all output-delta helpers used by this job.
           docker build \
-            --build-arg GO_VERSION="$go_version" \
             -f "$pr_dir/Dockerfile" \
             -t auth-operator:pr \
             "$pr_dir"
@@ -1202,9 +1258,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs:
+      - changes
       - trusted-baseline
       - candidate-pr
-    if: always()
+    if: always() && needs.changes.outputs.is_applicable == 'true'
     steps:
       - name: Download main output
         if: needs.trusted-baseline.result == 'success'

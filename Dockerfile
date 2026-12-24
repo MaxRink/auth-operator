@@ -1,10 +1,8 @@
 # Build stage
-# Go version is read from go.mod via GO_VERSION build arg
-# Default fallback if not provided (should match go.mod)
-ARG GO_VERSION=1.26.9
-# Digest pinned for supply-chain integrity; update with:
-#   docker buildx imagetools inspect golang:<version>-alpine
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade AS build
+# Literal tag and digest so Dependabot (docker ecosystem) can update both; it
+# cannot resolve build-arg interpolation in FROM. The tag must equal go.mod's
+# toolchain (or go) version; CI's Lint job enforces this.
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -17,6 +15,8 @@ WORKDIR /src
 RUN apk add --no-cache ca-certificates
 
 COPY go.mod go.sum ./
+# The root module replaces github.com/telekom/auth-operator/api with ./api.
+COPY api/go.mod api/go.sum api/
 RUN go mod download
 
 COPY . .

@@ -11,6 +11,8 @@ on:
       - 'chart/**'
       - 'go.mod'
       - 'go.sum'
+      - 'api/go.mod'
+      - 'api/go.sum'
       - 'Makefile'
       - 'versions.env'
       - 'hack/verify-helm-rbac.sh'
@@ -27,6 +29,8 @@ on:
       - 'chart/**'
       - 'go.mod'
       - 'go.sum'
+      - 'api/go.mod'
+      - 'api/go.sum'
       - 'Makefile'
       - 'versions.env'
       - 'hack/verify-helm-rbac.sh'
@@ -42,6 +46,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # run_id outside PRs: runs on main, tags and dispatches never share a group,
+  # so none of them is queued behind or cancelled by another.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: Lint Helm Chart
@@ -50,13 +60,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Load versions from versions.env
         run: grep -v '^#' versions.env | grep -v '^$' >> "$GITHUB_ENV"
 
       - name: Setup Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
 
@@ -80,12 +91,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Load versions from versions.env
         run: grep -v '^#' versions.env | grep -v '^$' >> "$GITHUB_ENV"
 
       - name: Setup Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
 
@@ -101,6 +114,14 @@ jobs:
           helm version --short
           ./bin/kustomize version
           go test ./chart/auth-operator/ -run TestCreatorTracking -count=1
+
+      - name: Test default-container annotations
+        env:
+          REQUIRE_CHART_TOOLS: "true"
+        run: |
+          go test ./chart/auth-operator/ -run DefaultContainer -count=1 -v | tee /tmp/default-container.log
+          # Fail if any of the three tests did not actually run (e.g. skipped).
+          test "$(grep -c '^--- PASS: .*DefaultContainer' /tmp/default-container.log)" -eq 3
 
       - name: Validate default values
         run: |
@@ -175,6 +196,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Load versions from versions.env
@@ -190,13 +212,13 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.go-version.outputs.version }}
           cache: true
 
       - name: Setup Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
 

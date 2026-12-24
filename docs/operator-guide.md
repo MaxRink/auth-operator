@@ -21,6 +21,8 @@ of the auth-operator in production Kubernetes environments.
 - [High Availability](#high-availability)
 - [Monitoring](#monitoring)
 - [Security Considerations](#security-considerations)
+  - [Webhook Certificate Rotation](#webhook-certificate-rotation)
+  - [Client Features We Don't Enable](#client-features-we-dont-enable)
 - [Upgrades](#upgrades)
 - [Backup and Recovery](#backup-and-recovery)
 - [Understanding ScopeNamespaced](#understanding-scopenamespaced)
@@ -60,6 +62,100 @@ make deploy OVERLAY=default
 
 > **⚠️ WARNING:** The Kustomize `default` overlay provides a basic installation but does **not** include the production-hardening primitives (split ServiceAccounts, NetworkPolicies, PodDisruptionBudgets, secure-metrics) provided by the Helm chart. For production environments, the Helm chart is the **only** recommended and fully hardened installation path.
 ```
+
+### Verify Release Signatures
+
+The release workflow signs the operator image and the OCI Helm chart keyless
+with [cosign](https://github.com/sigstore/cosign), using the workflow's GitHub
+OIDC identity. It also publishes an SPDX SBOM attestation (cosign) and SLSA
+build provenance (GitHub artifact attestations) for the image, and provenance
+for `install.yaml` and `crds.yaml`. Branch and pull request builds are not
+signed.
+
+Every signature names the signing workflow and tag as certificate identity,
+for example
+`https://github.com/telekom/auth-operator/.github/workflows/release.yml@refs/tags/v0.5.0-rc.26`.
+Pin both the identity and the issuer. The anchored expression below accepts
+only release tags of `release.yml` in this repository:
+
+```bash
+VERSION=0.5.0-rc.26   # release tag without the leading "v"
+ISSUER=https://token.actions.githubusercontent.com
+IDENTITY='^https://github\.com/telekom/auth-operator/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+```
+
+The commands need cosign v3 and, for provenance, the GitHub CLI (`gh`).
+
+```bash
+# Image signature
+cosign verify "ghcr.io/telekom/auth-operator:${VERSION}" \
+  --certificate-identity-regexp "${IDENTITY}" \
+  --certificate-oidc-issuer "${ISSUER}"
+
+# Helm chart signature
+cosign verify "ghcr.io/telekom/charts/auth-operator:${VERSION}" \
+  --certificate-identity-regexp "${IDENTITY}" \
+  --certificate-oidc-issuer "${ISSUER}"
+
+# SBOM attestation of the image
+cosign verify-attestation "ghcr.io/telekom/auth-operator:${VERSION}" \
+  --type spdxjson \
+  --certificate-identity-regexp "${IDENTITY}" \
+  --certificate-oidc-issuer "${ISSUER}" > /dev/null
+
+# SLSA build provenance of the image
+gh attestation verify "oci://ghcr.io/telekom/auth-operator:${VERSION}" \
+  --repo telekom/auth-operator \
+  --cert-identity-regex "${IDENTITY}" \
+  --deny-self-hosted-runners
+
+# Provenance of the release manifests
+gh release download "v${VERSION}" -R telekom/auth-operator -p install.yaml -p crds.yaml
+gh attestation verify install.yaml --repo telekom/auth-operator --cert-identity-regex "${IDENTITY}"
+gh attestation verify crds.yaml --repo telekom/auth-operator --cert-identity-regex "${IDENTITY}"
+```
+
+Each command exits non-zero if the artifact is unsigned, for example a branch
+build, or signed by another identity. Tags are mutable, so deploy the
+verified digest: the release notes list it, and published charts pin
+`image.digest` by default.
+
+To enforce the signature in the cluster, use an admission policy with the same
+identity. Example for Kyverno 1.13 or later (`type: SigstoreBundle` is required
+because the signatures are stored as Sigstore bundles):
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-auth-operator-image
+spec:
+  validationFailureAction: Enforce
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: verify-release-signature
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      verifyImages:
+        - type: SigstoreBundle
+          imageReferences:
+            - "ghcr.io/telekom/auth-operator:*"
+            - "ghcr.io/telekom/auth-operator@*"
+          mutateDigest: true
+          attestors:
+            - entries:
+                - keyless:
+                    issuer: "https://token.actions.githubusercontent.com"
+                    subjectRegExp: '^https://github\.com/telekom/auth-operator/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+                    rekor:
+                      url: https://rekor.sigstore.dev
+```
+
+Kyverno 1.19 marks `ClusterPolicy` as deprecated in favour of
+`ImageValidatingPolicy`; the identity and issuer stay the same.
 
 ### Verify Installation
 
@@ -257,7 +353,12 @@ must match when the Secret request is authorized. Grant namespace creation
 separately and carefully: this bridge does not confer it, and Kubernetes RBAC
 cannot constrain a `create namespaces` grant by `resourceNames`. A
 unordered GitOps execution does not guarantee the
-namespace is visible before the Secret is checked.
+namespace is visible before the Secret is checked. Where the API server cannot
+be configured, or for RestrictedBindDefinitions, gate the dependent apply on
+the namespace's
+[`AuthOperatorRoleBindingsReady` condition](condition-lifecycle.md#authoperatorrolebindingsready)
+instead, and let the dependent apply retry: API servers can authorize with the
+new RoleBindings a moment after the condition becomes `True`.
 
 The API server needs an `AuthorizationConfiguration` (Kubernetes 1.32+;
 earlier versions require checking version-specific support) with **Node,
@@ -296,6 +397,124 @@ must specify the `/authorize` URL, trusted CA, and a bearer token matching
 access to the endpoint; never enable unauthenticated `/authorize` in production.
 The chart installs neither this API-server configuration nor the token in the
 API server. The API server must be able to reach the webhook Service.
+
+#### Providing the Webhook CA
+
+The webhook cert rotator generates its CA after the chart is installed, so it
+is not known when the API server starts. If the API server must trust the
+webhook from its first start, for example when the authorization configuration
+is part of the node bootstrap data, generate the CA beforehand and pass it to
+the chart:
+
+```yaml
+webhookServer:
+  certificateAuthority:
+    certificate: |
+      -----BEGIN CERTIFICATE-----
+      ...
+    privateKey: |
+      -----BEGIN RSA PRIVATE KEY-----
+      ...
+```
+
+Put the same certificate, base64-encoded, into `certificate-authority-data` of
+the webhook kubeconfig. The chart writes the CA into the webhook certificate
+Secret and into the `caBundle` of the webhook configurations. The rotator keeps
+it and only issues the serving certificate. Set both values or neither.
+
+The rotator only keeps a CA that meets all of these requirements, otherwise it
+silently replaces it with a self-generated CA that the API server does not trust:
+
+- self-signed CA certificate with the DNS name `cert`
+- valid for longer than `webhookServer.certificates.renewBefore` (default 90
+  days, see [Webhook Certificate Rotation](#webhook-certificate-rotation))
+
+The provided certificate fixes the CA's validity:
+`webhookServer.certificates.caValidity` only applies to a CA the rotator
+generates, not to a provided one.
+
+The private key must be an RSA key in PKCS#1 encoding (`BEGIN RSA PRIVATE KEY`).
+The rotator keeps a CA with any other key format, but cannot sign the serving
+certificate with it, so the webhook would never become ready. The chart therefore
+rejects other key formats, such as PKCS#8 (`BEGIN PRIVATE KEY`) or EC keys, when
+it renders. Convert a PKCS#8 RSA key with
+`openssl rsa -in key.pem -out key-pkcs1.pem -traditional` (OpenSSL 3).
+
+Treat the private key like any other Secret: pass it from a Secret, for example
+with Flux `valuesFrom`, instead of committing it to a values file.
+
+To replace the CA without failing requests, rotate in stages. Two clients
+must trust the serving certificate: the API servers calling `/authorize`
+through their webhook kubeconfig, and the admission webhooks through the
+`caBundle` of their webhook configurations. Webhook replicas only load a new
+serving certificate after the kubelet has updated their mounted certificate
+Secret, which can take a minute or more, so both clients must trust the old
+and the new CA until every replica serves the new certificate. Otherwise
+`/authorize` calls fail TLS and fall through as `NoOpinion`, and admission
+requests fail TLS and are rejected, because the admission webhooks use
+`failurePolicy: Fail`.
+
+1. Trust both CAs in the API servers: put the old and the new CA certificate
+   into one PEM bundle and use it in the webhook kubeconfig of every API
+   server.
+2. Trust the new CA in the admission webhooks before any replica serves a
+   certificate from it: keep `certificate` and `privateKey`, and set
+   `additionalTrustedCertificates` to the new CA. The rotator keeps signing
+   with the old CA. Wait until the `caBundle` of every webhook configuration
+   contains both CAs.
+3. Switch the chart values to the new CA, and keep trusting the old one in the
+   admission webhooks:
+
+   ```yaml
+   webhookServer:
+     certificateAuthority:
+       certificate: |    # new CA
+         -----BEGIN CERTIFICATE-----
+         ...
+       privateKey: |     # key of the new CA
+         -----BEGIN RSA PRIVATE KEY-----
+         ...
+       additionalTrustedCertificates: |   # old CA
+         -----BEGIN CERTIFICATE-----
+         ...
+   ```
+
+   The chart writes both certificates, the new CA first, into `ca.crt` of the
+   webhook certificate Secret and into the `caBundle` of the webhook
+   configurations. The rotator signs a new serving certificate with the first
+   certificate, keeps the bundle and injects it into the webhook
+   configurations.
+4. Once all webhook replicas serve the new certificate, remove
+   `additionalTrustedCertificates` and the old CA from the kubeconfig of every
+   API server.
+
+An API server reads inline `certificate-authority-data` only at startup, so
+restart or re-bootstrap it after steps 1 and 4. A kubeconfig that references a
+file with `certificate-authority` is reread at runtime from Kubernetes 1.36 on
+(feature `ClientsAllowCARotation`, beta), within about five minutes.
+
+To move an installation from a self-generated CA to a provided one, use the
+same steps with `ca.crt` and `ca.key` of the webhook certificate Secret as the
+old CA and its key; step 2 sets them as `certificate` and `privateKey`. The
+same overlap does not exist when the rotator renews a CA it generated itself,
+`renewBefore` (default 90 days) before it expires: it replaces `ca.crt` and the `caBundle` with the new
+CA at once, so admission requests can fail until all replicas serve the new
+certificate. Provide the CA and rotate it in stages to avoid this.
+
+Do not remove the values once API servers trust the CA: Helm then deletes
+`ca.crt` and `ca.key` from the Secret, and the rotator silently generates a new
+CA that the API servers do not trust.
+
+The rotator writes `ca.crt`, `ca.key` and the `caBundle` fields with ordinary
+updates, not server-side apply, but the API server still records it as the
+field manager of every value it changes. It injects a changed `ca.crt` into the
+`caBundle` fields as soon as Helm has updated the Secret, usually before Helm
+applies the webhook configurations, and then owns these fields. A Helm 4
+upgrade with server-side apply that changes `certificateAuthority` afterwards,
+for example steps 3 and 4 of the staged rotation, or any change once the
+rotator has generated or replaced a CA, then conflicts with the rotator. Run
+`helm upgrade` with `--force-conflicts` in this case. Flux helm-controller
+forces these conflicts with server-side apply by default.
 
 The first definitive allow/deny in the chain wins: Node/RBAC allows bypass
 the bridge, and an earlier explicit deny cannot be overridden by it.
@@ -355,6 +574,7 @@ must end.
 | `--rbacpolicy-concurrency` | Max concurrent RBACPolicy reconciliations | `5` |
 | `--restrictedbinddefinition-concurrency` | Max concurrent RestrictedBindDefinition reconciliations | `5` |
 | `--restrictedroledefinition-concurrency` | Max concurrent RestrictedRoleDefinition reconciliations | `5` |
+| `--namespacestatus-concurrency` | Max concurrent reconciliations of the `AuthOperatorRoleBindingsReady` condition on namespaces with the owner label (0 to disable) | `1` |
 | `--cache-sync-timeout` | Timeout for waiting for CRDs to become available | `2m0s` |
 | `--graceful-shutdown-timeout` | Timeout for graceful shutdown of the manager | `30s` |
 | `--wait-for-crds` | Wait for required CRDs before starting controllers | `true` |
@@ -372,14 +592,38 @@ must end.
 | `--cert-rotation-secret-name` | Secret name for the rotated certificate | `""` |
 | `--cert-rotation-mutating-webhook` | Mutating webhook names to patch with CA bundle | `[]` |
 | `--cert-rotation-validating-webhook` | Validating webhook names to patch with CA bundle | `[]` |
+| `--webhook-ca-validity` | Lifetime of a CA the cert rotator generates; does not change a provided CA (see [Webhook Certificate Rotation](#webhook-certificate-rotation)) | `87600h0m0s` |
+| `--webhook-cert-validity` | Lifetime of the serving certificate the cert rotator generates | `8760h0m0s` |
+| `--webhook-cert-renew-before` | Renew the CA and the serving certificate this long before they expire; startup fails unless check interval < renew before < cert validity <= CA validity | `2160h0m0s` |
+| `--webhook-cert-check-interval` | How often the cert rotator checks the certificates | `12h0m0s` |
 | `--tdg-migration` | Enable legacy namespace ownership migration mode | `false` |
 | `--binddefinition-namespace-selector-label-group` | DNS label key domain allowed in BindDefinition namespace admission selectors; repeat or comma-separate for multiple domains | `[t-caas.telekom.com]` |
 | `--authorize-rate-limit` | Per-subject sustained requests/second per pod for the authorize endpoint; `0` disables limiting, enabled rates must be finite and at most `1e9` | `0` |
 | `--authorize-rate-burst` | Burst size for authorize endpoint rate limiter | `200` |
 | `--authorize-auth-token-file` | Bearer-token file required by `/authorize` callers | `""` |
 | `--allow-unauthenticated-authorize` | Explicit insecure opt-out for unauthenticated `/authorize` callers when no token file is configured | `false` |
+| `--disable-authorize-request-checks` | Disable the POST-only (405 with `Allow: POST`) and `application/json` Content-Type (415) checks on `/authorize`. Transitional; may be removed in a future release | `false` |
+| `--webhook-tls-go-defaults` | Use Go's default TLS settings instead of TLS 1.2+ with the pinned cipher suites (see below). Transitional; may be removed in a future release | `false` |
 | `--namespace-deletion-protection` | Enable namespace deletion protection (no admin bypass; see [Namespace Deletion Protection](#namespace-deletion-protection)) | `true` |
 | `--protected-namespaces` | Additional namespace names unconditionally protected from deletion, on top of `kube-system`, `kube-public`, `kube-node-lease`, `default` | `[]` |
+
+The webhook server accepts TLS 1.2 and TLS 1.3. For TLS 1.2 it accepts only
+ECDHE key exchange with AES-GCM or ChaCha20-Poly1305
+(`TLS_ECDHE_{ECDSA,RSA}_WITH_AES_128_GCM_SHA256`,
+`TLS_ECDHE_{ECDSA,RSA}_WITH_AES_256_GCM_SHA384`,
+`TLS_ECDHE_{ECDSA,RSA}_WITH_CHACHA20_POLY1305_SHA256`). TLS 1.3 cipher suites
+keep Go's defaults.
+
+`/authorize` accepts only `POST` requests with `Content-Type: application/json`
+(parameters such as `charset` are allowed). Other methods get `405 Method Not
+Allowed` with `Allow: POST`; other content types get `415 Unsupported Media
+Type`. At verbosity 2 (`--verbosity=2`), each `/authorize` request is logged
+with the caller address, method, status code and latency. The access log never
+contains the SubjectAccessReview body or tokens. The caller address is the TCP
+peer (`RemoteAddr`); `X-Forwarded-For` is not trusted. When the API server
+reaches the webhook through a proxy (for example a Konnectivity egress
+selector or a mesh sidecar), the logged address is the proxy's, not the API
+server's.
 
 Authorization uses the tagged `t-caas-go-library` keyed rate limiter and
 request-local namespace selector cache. Subject keys remain the user plus
@@ -412,9 +656,12 @@ Both labels are immutable on ordinary updates. The add-on identity is a built-in
 BindDefinition selector key even with custom allowed label domains, and can
 derive `owner=addon` during namespace creation. ServiceAccount namespace ownership
 inheritance includes it. Ordinary users require matching BindDefinition
-authorization. ServiceAccounts may also CREATE/UPDATE without a matching
+authorization. ServiceAccounts may also UPDATE without a matching
 BindDefinition when their source namespace has valid, non-empty tracked ownership
 labels that exactly match the target; this fallback does not authorize DELETE.
+CREATE uses it only for ServiceAccounts opted in by an administrator or with
+strict ownership disabled (see the
+[namespace label contract](api-reference/namespace-ownership.md)).
 Kubernetes RBAC authorization still applies to every request.
 
 With `--tdg-migration`, protected-label migration bypass principals may reclassify
@@ -663,6 +910,15 @@ webhookServer:
   authorizeAuth:
     tokenSecretName: ""     # Existing Secret with the /authorize bearer token
     tokenSecretKey: token
+  certificateAuthority:     # Optional CA for the webhook serving certificate
+    certificate: ""         # PEM CA certificate
+    privateKey: ""          # PEM PKCS#1 RSA private key
+    additionalTrustedCertificates: ""  # PEM CAs also trusted, e.g. the old CA in a rotation
+  certificates:             # Rotator lifetimes as Go durations; empty keeps the default
+    caValidity: ""          # 87600h; generated CAs only, not a provided CA
+    certValidity: ""        # 8760h
+    renewBefore: ""         # 2160h
+    checkInterval: ""       # 12h
   resources:
     limits:
       cpu: 150m
@@ -874,7 +1130,9 @@ replica. With `--disable-cert-rotation`, registration proceeds immediately using
 externally managed certificates; readiness still waits for the webhook server
 to start. Rotation requires an explicit `--certs-dir`, namespace, Secret name,
 DNS name and non-empty webhook configuration names when supplied; incomplete
-rotation configuration fails startup rather than waiting indefinitely.
+rotation configuration, or certificate lifetimes that violate
+`checkInterval < renewBefore < certValidity <= caValidity`, fail startup
+before the manager starts rather than waiting indefinitely.
 `TestPlatformCertificateLifecycle` runs the
 real webhook command against envtest to characterize bootstrap, serving/CA
 renewal, CA injection, readiness gating, disabled rotation, and non-leader
@@ -910,7 +1168,8 @@ kubectl get clusterrole auth-operator-manager-role -o yaml
 
 ### Webhook Security
 
-- Webhooks use TLS certificates auto-rotated by cert-controller
+- Webhooks use TLS certificates auto-rotated by cert-controller; see
+  [Webhook Certificate Rotation](#webhook-certificate-rotation)
 - Certificates are stored in a Secret in the operator namespace
 - Namespace admission webhooks are disabled by default in Helm; when enabled,
   their `failurePolicy` is `Fail` to prevent unauthorized namespace changes
@@ -921,6 +1180,217 @@ endpoint through an `AuthorizationConfiguration` webhook entry. Matching
 authorizers are evaluated by name order. Explicit deny decisions and rate-limit
 responses deny the request; no matching authorizer returns no opinion so later
 API server authorizers may still allow the request.
+
+### Webhook Certificate Rotation
+
+The webhook server generates its own CA and serving certificate with
+[cert-controller](https://github.com/open-policy-agent/cert-controller). Both
+are stored in the Secret `<fullname>-webhook-certs` in the release namespace.
+`<fullname>` is the chart's full name: `fullnameOverride` if set, otherwise
+the release name if it contains `auth-operator`, otherwise
+`<release>-auth-operator`. The release `auth-operator` and the Kustomize
+installation both use `auth-operator-webhook-certs`.
+
+| Key | Content |
+|-----|---------|
+| `ca.crt` / `ca.key` | Self-signed CA (`CN=cert`, `O=t-caas`) and its private key |
+| `tls.crt` / `tls.key` | Serving certificate for `<fullname>-webhook-service.<namespace>.svc` and its private key |
+
+The rotator runs on the elected webhook-server replica. It uses
+cert-controller's defaults unless you set the flags or chart values:
+
+| Setting | Default | Flag | Chart value |
+|---------|---------|------|-------------|
+| CA validity | 10 years (`87600h`) | `--webhook-ca-validity` | `webhookServer.certificates.caValidity` |
+| Serving certificate validity | 1 year (`8760h`) | `--webhook-cert-validity` | `webhookServer.certificates.certValidity` |
+| Renewal | 90 days (`2160h`) before expiry (CA and serving certificate) | `--webhook-cert-renew-before` | `webhookServer.certificates.renewBefore` |
+| Check interval | 12 hours (`12h`), and on every change to the Secret | `--webhook-cert-check-interval` | `webhookServer.certificates.checkInterval` |
+
+Values are Go durations, such as `720h` or `90m`; Go durations have no day
+unit. An empty chart value renders no flag, so the default applies. Each value
+must be at least one second, and the webhook server refuses to start unless
+`checkInterval < renewBefore < certValidity <= caValidity`. Shortening only
+the serving certificate validity below 90 days therefore also needs a shorter
+renewal window, for example:
+
+```yaml
+webhookServer:
+  certificates:
+    certValidity: 720h   # 30 days
+    renewBefore: 168h    # 7 days
+```
+
+New lifetimes apply to the next certificate the rotator generates. Existing
+certificates keep their validity until they are renewed; remove the Secret
+data as in [Planned Rotation](#planned-rotation) to apply them at once. Every
+renewal restarts the replica that wrote the Secret and changes `tls.crt` on
+all replicas, and a CA renewal changes `caBundle` (see
+[Planned Rotation](#planned-rotation) for the outage windows), so do not
+shorten the lifetimes further than needed.
+
+With a CA provided in `webhookServer.certificateAuthority` (see
+[Providing the Webhook CA](#providing-the-webhook-ca)), the provided
+certificate fixes the CA's validity; `caValidity` does not change it and only
+applies to a CA the rotator generates itself. `certValidity`, `renewBefore` and
+`checkInterval` apply to the serving certificate signed by the provided CA as
+usual. The webhook server still checks `certValidity <= caValidity` against
+the configured `caValidity`, not against the provided CA. The rotator
+replaces a provided CA that expires within `renewBefore` with a CA it
+generates, valid for `caValidity`, which the API servers do not trust; rotate
+the provided CA in stages before that.
+
+When it writes new certificates, the rotator injects `ca.crt` as `caBundle`
+into every webhook configuration passed with `--cert-rotation-*-webhook`: the
+binder validating webhook, and the namespace validating and mutating webhooks
+and the pod deletion guard when enabled. The replica that wrote the Secret
+then restarts to load the new files. The other replicas reload them once the
+kubelet updates the mounted Secret.
+
+The API server's `/authorize` kubeconfig (see
+[Authorization Before Binding](#authorization-before-binding)) is not updated
+by the rotator. Whenever the CA changes, put the new `ca.crt` into its
+`certificate-authority-data` and reload the API servers. Until then, the
+webhook authorizer fails with a TLS error and returns no opinion.
+
+#### Who Can Read the Keys
+
+Anyone who can read the Secret holds the CA key and can issue certificates
+that the API server trusts for these webhooks. With the chart defaults, this
+includes:
+
+- the webhook-server ServiceAccount, through the Role
+  `<fullname>-webhook-secrets` (`get`, `patch`, `update` on this Secret, and
+  `list`/`watch` on Secrets in the namespace for the informer);
+- the controller-manager ServiceAccount, whose ClusterRole grants `get`,
+  `list` and `watch` on all resources;
+- every user or ServiceAccount allowed to `get`, `list` or `watch` Secrets in
+  the release namespace or cluster-wide.
+
+Check a subject with `kubectl auth can-i`:
+
+```bash
+NS=auth-operator-system
+SECRET=auth-operator-webhook-certs
+kubectl auth can-i get "secrets/${SECRET}" -n "${NS}" --as="<user>"
+kubectl auth can-i list secrets -n "${NS}" --as="system:serviceaccount:<namespace>:<name>"
+```
+
+#### Inspect the Certificates
+
+```bash
+NS=auth-operator-system
+RELEASE=auth-operator            # Helm release name
+FULLNAME=auth-operator           # chart full name, see above
+SECRET="${FULLNAME}-webhook-certs"
+
+# CA and serving certificate: subject, issuer, validity, fingerprint
+kubectl -n "${NS}" get secret "${SECRET}" -o jsonpath='{.data.ca\.crt}' | base64 -d | \
+  openssl x509 -noout -subject -dates -fingerprint -sha256
+kubectl -n "${NS}" get secret "${SECRET}" -o jsonpath='{.data.tls\.crt}' | base64 -d | \
+  openssl x509 -noout -subject -issuer -dates
+
+# Every webhook configuration of the release must carry the current CA.
+# Expect one line per configuration; anything but "ok" needs attention.
+CA=$(kubectl -n "${NS}" get secret "${SECRET}" -o jsonpath='{.data.ca\.crt}')
+[ -n "${CA}" ] || echo "ERROR ${SECRET} has no ca.crt"
+for c in $(kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations \
+    -l app.kubernetes.io/instance="${RELEASE}" -o name); do
+  if ! bundles=$(kubectl get "${c}" \
+      -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{"\n"}{end}'); then
+    echo "ERROR ${c}"
+  elif [ -n "${CA}" ] && [ -n "${bundles}" ] && \
+      ! printf '%s\n' "${bundles}" | grep -qvxF "${CA}"; then
+    echo "ok    ${c}"
+  else
+    echo "STALE ${c}"
+  fi
+done
+```
+
+No output means that the selector matched no webhook configuration. The
+Kustomize installation sets no `app.kubernetes.io/instance` label; select its
+webhook configurations with `-l app.kubernetes.io/name=auth-operator`
+instead.
+
+To check the certificate the webhook Service serves, run
+`kubectl -n "${NS}" port-forward "svc/${FULLNAME}-webhook-service" 9443:443` in a
+second shell, save `ca.crt` to a file, and run:
+
+```bash
+openssl s_client -connect 127.0.0.1:9443 \
+  -servername "${FULLNAME}-webhook-service.${NS}.svc" \
+  -CAfile ca.crt -verify_return_error </dev/null | grep 'Verify return code'
+```
+
+#### Planned Rotation
+
+Rotate the CA and the serving certificate before the scheduled renewal, for
+example after a change of personnel with Secret access:
+
+1. Remove the certificates from the Secret. The chart creates the Secret
+   without data, so this is its initial state:
+
+   ```bash
+   kubectl -n "${NS}" patch secret "${SECRET}" --type=json \
+     -p='[{"op":"remove","path":"/data"}]'
+   ```
+
+2. The leader generates a new CA and serving certificate within seconds,
+   restarts, and injects the new `caBundle` after it is elected again (about
+   30 seconds with the default lease settings). Restart all replicas so that
+   none serves the old certificate:
+
+   ```bash
+   kubectl -n "${NS}" rollout restart "deployment/${FULLNAME}-webhook-server"
+   kubectl -n "${NS}" rollout status "deployment/${FULLNAME}-webhook-server"
+   ```
+
+3. Run the inspection commands above: the CA fingerprint changed, and every
+   webhook configuration reports `ok`.
+4. If the API servers use `/authorize`, update their kubeconfig with the new
+   `ca.crt`.
+
+The rotation has two windows in which admission calls fail. Until the new
+`caBundle` is injected, the API server still trusts only the old CA and
+rejects replicas that already serve the new certificate, starting with the
+restarted leader. After the injection, it rejects replicas that still serve
+the old certificate, until they reload or restart. The outage ends when the
+rollout in step 2 has finished. The webhooks use `failurePolicy: Fail`, so
+writes to auth-operator resources, and to Namespaces when namespace admission
+is enabled, can fail in both windows. Rotate in a maintenance window.
+
+With a CA provided in `webhookServer.certificateAuthority`, do not remove the
+Secret data: the rotator would replace the provided CA with a generated one.
+Rotate in stages instead, as described in
+[Providing the Webhook CA](#providing-the-webhook-ca), which avoids both
+windows.
+
+#### Suspected Key Compromise
+
+Treat a leak of `ca.key` or `tls.key` like a leak of any credential that the
+API server trusts:
+
+1. Find and remove the access path first. Review who can read the Secret (see
+   above), revoke unexpected RoleBindings and ClusterRoleBindings, and rotate
+   the credentials of the subject that leaked the key.
+2. Rotate as in [Planned Rotation](#planned-rotation). Replacing `caBundle`
+   removes the API server's trust in the old CA and in every certificate it
+   signed.
+3. If the `/authorize` bearer token Secret
+   (`webhookServer.authorizeAuth.tokenSecretName`) lives in the same
+   namespace, the same access path usually exposes it. Rotate it: write the
+   new token into the Secret and into the authorization webhook kubeconfig of
+   every API server, reload the API servers, and confirm that authorization
+   works once all webhook replicas have picked up the new token. The webhook
+   denies requests that carry the old token.
+4. Search the API server audit logs for reads of the Secret before the
+   rotation: `get` on `secrets/<fullname>-webhook-certs`, and `list` or `watch`
+   on `secrets` in the release namespace or cluster-wide. Include the two
+   operator ServiceAccounts: stolen tokens or a compromised operator pod read
+   as these identities. Tell their regular informer traffic apart from
+   unusual reads by source IP, user agent and time. A copy of the old key
+   cannot be revoked, only made worthless by the rotation, so the audit trail
+   decides how far back to investigate.
 
 ### Network Policies
 
@@ -1041,6 +1511,41 @@ API server IP or provide an equivalent API-server `additionalRules` entry. Helm
 rendering fails without one of these API-server egress paths so the operator is
 not installed into a namespace where it can resolve DNS but cannot reach the
 Kubernetes API.
+
+### Client Features We Don't Enable
+
+The operator serves an authorization webhook (`/authorize`) and talks to the
+API server through client-go. The operator does not opt into the client-go
+features below and must not depend on them. The same applies to any other
+component that calls an authorization or token-authentication webhook.
+
+- **CBOR (`ClientsPreferCBOR`, `ClientsAllowCBOR`): never enable.** Before
+  Kubernetes 1.35, an API server with `ClientsPreferCBOR` enabled sent an
+  inappropriate `Content-Type` to authorization, token authentication,
+  ImagePolicy admission and audit webhooks
+  ([kubernetes#132960](https://github.com/kubernetes/kubernetes/pull/132960)).
+  The failure mode is a malformed authorization request, which lands on an
+  access-control decision. Both gates are alpha and off by default, and the
+  operator gains nothing from them that justifies that risk on any cluster
+  version.
+- **WatchList / API streaming (`WatchListClient`): do not force or rely on
+  it.** The gate changed state in almost every release from 1.30 to 1.35
+  (beta in 1.31 and reverted in the same release, server gate off again in
+  1.33). Kubernetes 1.34 removed streaming from `List()` on the REST, typed,
+  dynamic and metadata clients, so only informers stream, and 1.34 informers
+  silently ignored configured `Transformer` funcs (fixed in 1.35,
+  [kubernetes#135580](https://github.com/kubernetes/kubernetes/pull/135580)).
+  client-go 0.35 and later turn `WatchListClient` on by default for informers,
+  which fall back to a regular LIST when the server does not support
+  streaming. Leave that default alone, and treat streaming-list memory
+  savings as a property of the cluster version: server-side streaming
+  collection encoding (`StreamingCollectionEncodingToJSON`/`ToProtobuf`, 1.33)
+  is transparent to clients and needs no opt-in.
+
+client-go also reads gate overrides from `KUBE_FEATURE_<gate>` environment
+variables. Do not set `KUBE_FEATURE_ClientsPreferCBOR`,
+`KUBE_FEATURE_ClientsAllowCBOR` or `KUBE_FEATURE_WatchListClient` in the
+operator's environment.
 
 ---
 
@@ -1355,6 +1860,7 @@ overhead on the hot path.
 ## See Also
 
 - [Debugging Guide](debugging-guide.md) — Troubleshooting and diagnostics
+- [Logging Reference](logging-reference.md) — Log levels, messages and fields
 - [Metrics and Alerting](metrics-and-alerting.md) — Metric reference and alerts
 - [SSA Architecture](ssa-architecture.md) — Server-Side Apply internals
 - [Condition Lifecycle](condition-lifecycle.md) — Status condition reference

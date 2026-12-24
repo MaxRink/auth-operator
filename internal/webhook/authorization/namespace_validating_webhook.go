@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-logr/logr"
 	authorizationv1alpha1 "github.com/telekom/auth-operator/api/authorization/v1alpha1"
+	webhookv1alpha1 "github.com/telekom/auth-operator/internal/webhook/authorization/v1alpha1"
 	"github.com/telekom/auth-operator/pkg/metrics"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -33,6 +34,11 @@ type NamespaceValidator struct {
 	Decoder                         admission.Decoder
 	TDGMigration                    bool
 	DisableCAPIOperatorUpdateBypass bool
+	// DisableStrictSANamespaceOwnership restores hosting-namespace inheritance
+	// on CREATE for all ServiceAccounts. Transitional; may be removed.
+	DisableStrictSANamespaceOwnership bool
+	// Emergency limits emergency authorization to the cluster's own tenant.
+	Emergency EmergencyNamespaceScope
 
 	// DeletionProtection enables namespace deletion protection: platform and
 	// opted-in namespaces require the allow-deletion annotation, and system
@@ -356,7 +362,7 @@ func (v *NamespaceValidator) authorizeViaBindDefinitions(ctx context.Context, lo
 
 	listCtx, cancel := context.WithTimeout(ctx, authorizationv1alpha1.WebhookCacheTimeout)
 	defer cancel()
-	bindDefinitions, err := freshBindDefinitionsWithRoleBindings(listCtx, v.Client, v.admissionReader())
+	bindDefinitions, err := freshBindDefinitionsWithRoleBindings(listCtx, v.Client, v.admissionReader(), strictServiceAccountCreate(req.Operation, saInfo, v.DisableStrictSANamespaceOwnership))
 	if err != nil {
 		logger.Error(err, "failed to list BindDefinitions", "namespace", req.Name)
 		metrics.WebhookRequestsTotal.WithLabelValues(metrics.WebhookNamespaceValidator, string(req.Operation), metrics.WebhookResultErrored).Inc()
@@ -431,14 +437,23 @@ func (v *NamespaceValidator) authorizeViaBindDefinitions(ctx context.Context, lo
 		return admission.Allowed("")
 	}
 
+	if emergencyTenantAuthorization(ctx, v.Client, req, ns, v.Emergency) {
+		metrics.WebhookRequestsTotal.WithLabelValues(metrics.WebhookNamespaceValidator, string(req.Operation), metrics.WebhookResultAllowed).Inc()
+		return admission.Allowed("Emergency tenant namespace authorization")
+	}
+
 	// Last resort: if the user is a ServiceAccount performing CREATE/UPDATE, check if
 	// its source namespace has the same tracked ownership labels as the target namespace (issue #202).
 	// This is restricted to CREATE/UPDATE — DELETE is intentionally excluded.
-	if saInfo.IsServiceAccount &&
-		(req.Operation == admissionv1.Create || req.Operation == admissionv1.Update) {
+	// On CREATE in strict mode, only the per-ServiceAccount inherit annotation enables it.
+	if saInfo.IsServiceAccount && (req.Operation == admissionv1.Create || req.Operation == admissionv1.Update) {
 		saCtx, saCancel := context.WithTimeout(ctx, authorizationv1alpha1.WebhookCacheTimeout)
 		defer saCancel()
-		inheritedLabels, saErr := GetSANamespaceTrackedLabels(saCtx, v.admissionReader(), saInfo)
+		inherit, saErr := mayInheritHostingNamespace(saCtx, v.admissionReader(), req.Operation, saInfo, v.DisableStrictSANamespaceOwnership)
+		var inheritedLabels map[string]string
+		if saErr == nil && inherit {
+			inheritedLabels, saErr = GetSANamespaceTrackedLabels(saCtx, v.admissionReader(), saInfo)
+		}
 		if saErr != nil {
 			logger.Error(saErr, "failed to lookup SA namespace labels", "saNamespace", saInfo.Namespace, "targetNamespace", req.Name)
 			metrics.WebhookRequestsTotal.WithLabelValues(metrics.WebhookNamespaceValidator, string(req.Operation), metrics.WebhookResultErrored).Inc()
@@ -549,7 +564,7 @@ func namespaceMatchesSelector(ns *corev1.Namespace, selector *metav1.LabelSelect
 }
 
 func addonSelectorAuthorizesNamespace(ns *corev1.Namespace, selector *metav1.LabelSelector) bool {
-	if !authorizationv1alpha1.AddonNamespaceSelectorIsScoped(selector) {
+	if !webhookv1alpha1.AddonNamespaceSelectorIsScoped(selector) {
 		return false
 	}
 	if ns.Labels[authorizationv1alpha1.LabelKeyOwner] == authorizationv1alpha1.OwnerAddon ||

@@ -7,49 +7,428 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Publish the CRD Go types as the separate module
+  `github.com/telekom/auth-operator/api`, so consumers of the types no longer
+  inherit the operator's dependencies. The release workflow tags
+  `api/vX.Y.Z` for every release tag `vX.Y.Z`. Consumers that switch to the
+  module must upgrade or drop their requirement on the root module to a
+  version without `api/` to avoid `ambiguous import` errors. The root module
+  is not meant to be imported by other modules; releases need only the tag.
+- Add the webhook flags `--webhook-ca-validity`, `--webhook-cert-validity`,
+  `--webhook-cert-renew-before` and `--webhook-cert-check-interval`, and the
+  matching Helm values under `webhookServer.certificates`, to set the
+  lifetimes of the certificates the webhook cert rotator generates. Unset,
+  they keep cert-controller's defaults (CA 10 years, serving certificate
+  1 year, renewal 90 days before expiry, check every 12 hours). The webhook
+  server refuses to start unless check interval < renew before < certificate
+  validity <= CA validity. The CA validity does not apply to a CA provided in
+  `webhookServer.certificateAuthority` (#661).
+- Add the optional Helm values `webhookServer.certificateAuthority.certificate`
+  and `webhookServer.certificateAuthority.privateKey`. The webhook cert rotator
+  keeps the provided CA instead of generating one, so the CA can be part of the
+  API server authorization webhook kubeconfig before the cluster is bootstrapped.
+  The private key must be a PKCS#1 RSA key; the chart rejects other key formats (#642).
+- Add the optional Helm value
+  `webhookServer.certificateAuthority.additionalTrustedCertificates`. The
+  admission webhooks trust these CA certificates in addition to the provided
+  CA, so a staged CA rotation keeps admission working while webhook replicas
+  still serve a certificate from the old CA (#658).
+- Optional node-scoped pod deletion guard for delegated identities
+  (`podDeletionGuard`, `--pod-deletion-guard`, default off): a Pod DELETE by an
+  identity selected by the webhook's `matchConditions` is allowed only on the
+  node and for the user named in a target ConfigMap; a missing or unreadable
+  ConfigMap denies (fail closed). Other identities never reach the webhook.
+- Every binary takes `--log-format` (`text`, the default, or `json` with one
+  JSON object per line), `--log-level` (`error`, `warn`, `info`, `debug`)
+  next to `--verbosity`, and the `LOG_FORMAT`, `LOG_LEVEL` and
+  `LOG_VERBOSITY` environment variables. Helm: `global.logFormat`, and
+  `global.logLevel` now also accepts a level name. Defaults are unchanged.
+- [Logging Reference](docs/logging-reference.md): every log message by binary,
+  component and level, the authorization decision fields, personal data and
+  verbosity guidance, kept in sync with the code by `go test ./hack/logref`.
+- The controller reports an `AuthOperatorRoleBindingsReady` condition on
+  Namespaces labelled `t-caas.telekom.com/owner`. It is `True` once every
+  RoleBinding that BindDefinitions and RestrictedBindDefinitions require in the
+  namespace exists with the expected owner, roleRef and subjects and the
+  referenced Role/ClusterRole exists, aggregated ClusterRoles with the rules of
+  their fragments (`AuthOperatorRoleBindingsReconciled`), or
+  when no definition selects the namespace
+  (`AuthOperatorRoleBindingsNotRequired`). It is `False` with
+  `AuthOperatorRoleBindingsPending` while bindings, subjects or roles are still
+  missing, and with `AuthOperatorRoleBindingsFailed` when an owning definition
+  is stalled (other than by `missing-role-policy: error`), violates its
+  RBACPolicy, or collides with another definition's RoleBinding name. Messages
+  carry counts only; the controller logs the names. RestrictedBindDefinitions
+  only count inside their RBACPolicy's `appliesTo` scope, and their policy
+  violations only while the current RBACPolicy still rejects them. `True`
+  confirms the RBAC objects auth-operator observed; each API server authorizes
+  from its own RBAC cache, so dependent applies must retry a short-lived
+  `Forbidden`.
+  Pending namespaces are rechecked with backoff (10 s to 5 minutes), settled
+  ones every 10 minutes, and creating or deleting a referenced role
+  re-evaluates them immediately. GitOps tools can gate
+  namespaced resources on it, for example with a Flux Kustomization
+  `healthCheckExprs` entry for `v1/Namespace` and `dependsOn`. Removing the
+  owner label removes the condition; after disabling the controller or rolling
+  back, `hack/remove-namespace-rolebindings-condition.sh` removes stale
+  conditions. Changes are recorded as events regarding the namespace, stored in
+  the `default` namespace. Reconciles are reported with
+  `controller="NamespaceStatus"` in the reconcile metrics. The new
+  `--namespacestatus-concurrency` flag (Helm:
+  `controller.namespaceStatusConcurrency`, default `1`, `0` disables) controls
+  the reconciler; `helm upgrade --reuse-values` from older releases omits it
+  and keeps the default.
+
+### Changed
+
+- A BindDefinition blocked by `missing-role-policy: error` reports `Stalled`
+  with reason `MissingRoleRefs` instead of `Error`.
+- `auth-operator` reports command errors (for example a missing kubeconfig)
+  as an error log line, `command failed`, instead of cobra's `Error:` text
+  and usage.
+- `hack/verify-rendered-rbac.go` and `hack/benchmark` report failures as klog
+  error lines (`E<date> ... "rendered RBAC verification failed" err="..."`,
+  `"creator-tracking benchmark failed"`) instead of the bare error text;
+  `verify-rendered-rbac` logs a missing argument as `invalid arguments` and
+  exits with status 2. Use `--log-format=json` for machine-readable output.
+- **BREAKING (Go API):** the CRD admission webhooks moved from
+  `api/authorization/v1alpha1` to `internal/webhook/authorization/v1alpha1`,
+  so the API package no longer imports operator packages. The
+  `(*T).SetupWebhookWithManager` methods, the `*Validator` types and the
+  validation helpers (`ValidateWebhookAuthorizer`,
+  `ValidateRoleDefinitionAggregateFrom`, `AddonNamespaceSelectorIsScoped`,
+  `ValidateNamespaceAdmissionSelectorLabelGroups`) now live under `internal/`
+  and cannot be imported from outside this module; there is no public
+  replacement. `AuthZConditionType`, `AuthZConditionReason` and
+  `AuthZConditionMessage` are now defined in the API package and
+  `pkg/conditions` aliases them. Webhook paths, manifests and admission
+  behavior are unchanged.
+
+### Security
+
+- **BREAKING:** emergency namespace authorization (`use` on
+  `escalationguards.breakglass.t-caas.telekom.com/platform-emergency`, #616)
+  now admits only namespaces of the cluster's own tenant, set with
+  `--emergency-namespace-tenant` (Helm `webhookServer.emergencyNamespaceTenant`).
+  Since v0.5.0-rc.22 it admitted CREATE, UPDATE and DELETE of every tenant's
+  namespaces, and `cluster-admin` satisfies the review through its wildcard
+  rule, so any cluster-admin binding could change or delete other tenants'
+  namespaces regardless of its BindDefinition scope (#640).
+
+  **Upgrade note:** emergency authorization admits nothing until
+  `webhookServer.emergencyNamespaceTenant` is set; the webhook logs a startup
+  warning while it is unset and refuses to start when the value is not a valid
+  label value. BindDefinition grants are unaffected. Set `webhookServer.emergencyNamespaceCrossTenant: "true"`
+  (`--emergency-namespace-cross-tenant=true`) to restore the cluster-wide
+  scope; this is a transitional escape hatch and may be removed in a future
+  release.
+
+- **BREAKING:** on Namespace CREATE, a ServiceAccount is authorized only by
+  namespace grants in non-restricted BindDefinitions with RoleBindings; it no
+  longer inherits ownership from its hosting namespace, **including when it
+  has no BindDefinition grant at all**. Previously a ServiceAccount without
+  grants inherited, so removing its last grant widened its access. A match
+  includes group subjects such as `system:serviceaccounts:<namespace>`;
+  `*-namespaced-reader-restricted` and `clusterRoleBindings`-only
+  BindDefinitions do not count. UPDATE keeps the exact-match hosting-namespace
+  fallback, and the privileged and `tdgMigration` bypasses are unchanged
+  (#617).
+
+  **Upgrade note:** every namespace-creating ServiceAccount without a
+  BindDefinition grant loses inheritance and its namespace CREATEs are denied.
+  This includes platform controllers such as
+  `flux-system/kustomize-controller` and `flux-system/helm-controller` unless
+  `tdgMigration` bypasses them. Before upgrading, for each affected
+  ServiceAccount do one of the following:
+
+  - Add an explicit BindDefinition grant for every owner it creates namespaces
+    for, for example:
+
+    ```yaml
+    apiVersion: authorization.t-caas.telekom.com/v1alpha1
+    kind: BindDefinition
+    metadata:
+      name: flux-platform-namespaces
+    spec:
+      targetName: flux-platform-namespaces
+      subjects:
+        - kind: ServiceAccount
+          name: kustomize-controller
+          namespace: flux-system
+        - kind: ServiceAccount
+          name: helm-controller
+          namespace: flux-system
+      # Flux owns these ServiceAccounts; without this list auth-operator
+      # would create and own them if they do not exist yet.
+      externalServiceAccountRefs:
+        - name: kustomize-controller
+          namespace: flux-system
+        - name: helm-controller
+          namespace: flux-system
+      roleBindings:
+        - clusterRoleRefs: ["view"]
+          namespaceSelector:
+            - matchLabels:
+                t-caas.telekom.com/owner: platform
+    ```
+
+    This also creates a `view` RoleBinding for both controllers in every
+    platform-owned namespace.
+
+  - Or have a cluster administrator annotate it with
+    `t-caas.telekom.com/inherit-hosting-namespace-ownership: "true"`.
+  - Or, temporarily for all ServiceAccounts, set
+    `--strict-sa-namespace-ownership=false` (Helm
+    `webhookServer.strictSANamespaceOwnership: "false"`).
+
+  The annotation and the flag are transitional escape hatches and may be
+  removed in a future release. To find affected ServiceAccounts, search the
+  API server audit log for namespace `create` requests by
+  `system:serviceaccount:*` users, or list ServiceAccounts that may create
+  namespaces but are not a ServiceAccount subject of any grant (group
+  subjects need a manual check):
+
+  ```sh
+  kubectl get binddefinitions -o json | jq -r '.items[]
+    | select(.metadata.name | endswith("-namespaced-reader-restricted") | not)
+    | select((.spec.roleBindings // []) | length > 0)
+    | .spec.subjects[] | select(.kind == "ServiceAccount")
+    | "\(.namespace):\(.name)"' | sort -u > granted.txt
+  kubectl get serviceaccounts -A \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}:{.metadata.name}{"\n"}{end}' |
+    while read -r sa; do
+      grep -qx "$sa" granted.txt && continue
+      [ "$(kubectl auth can-i create namespaces --as="system:serviceaccount:$sa" 2>/dev/null)" = yes ] && echo "$sa"
+    done
+  ```
+
+  A new ValidatingAdmissionPolicy
+  (Kubernetes 1.30+) lets only `kubernetes-admin` and `system:masters` set,
+  change or remove the annotation. It is on by default: Helm
+  `webhookServer.inheritHostingNamespaceOwnershipGuard` (`auto` renders it
+  when the cluster serves the v1 VAP API, `disabled` turns it off) and
+  kustomize `config/webhook/serviceaccount_ownership_annotation_vap.yaml`
+  (remove it on clusters older than 1.30). **RBAC:** the webhook ClusterRole now needs `get` on
+  ServiceAccounts; the Helm chart grants it when `namespaceAdmission.enabled`
+  and kustomize in `config/webhook/rbac.yaml`. Custom ClusterRoles must add it,
+  otherwise ServiceAccount namespace CREATEs fail closed with HTTP 500.
+- The webhook server requires TLS 1.2 or later. For TLS 1.2 it accepts only
+  ECDHE cipher suites with AES-GCM or ChaCha20-Poly1305; TLS 1.3 keeps Go's
+  defaults. Opt out with `--webhook-tls-go-defaults=true` (Helm:
+  `webhookServer.tlsGoDefaults: true`). Transitional; may be removed in a
+  future release.
+- `/authorize` accepts only `POST` (else `405` with `Allow: POST`) with
+  `Content-Type: application/json` (else `415`). Opt out with
+  `--disable-authorize-request-checks=true` (Helm:
+  `webhookServer.disableAuthorizeRequestChecks: true`). Transitional; may be
+  removed in a future release.
+- `/authorize` access log at verbosity 2: caller address, method, status code
+  and latency. The SubjectAccessReview body and tokens are not logged.
+- A wildcard resource (`*` or `*/<subresource>`) in a RestrictedRoleDefinition's
+  `spec.constrainedImpersonation.actions` no longer bypasses RBACPolicy
+  `roleLimits.forbiddenResourceVerbs`. Previously `resources: ["*"]` passed a
+  policy that forbade, for example, `impersonate-on:user-info:get` on
+  `secrets`, although the generated role grants it. Such
+  RestrictedRoleDefinitions now report `PolicyCompliant=False` and their
+  generated role is deprovisioned; list the permitted resources explicitly.
+
+### CI
+
+- New E2E job "E2E Provided Webhook CA": installs the chart with a CA generated
+  beforehand through a real API server authorization chain, checks the rotator
+  keeps it and every webhook trusts it, and rotates to a new CA without TLS
+  failures of admission requests (#658).
+- Fix a race in the benchmark lifecycle static checks: the signal test read the
+  build child PID before the Docker shim had written it. Failing static checks
+  now name the failing line.
+- Output Delta Comment runs on `workflow_run` after Output Delta completes,
+  instead of on `pull_request_target`, which GitHub blocks by default since
+  2026-12-02 and which made the workflow fail with `startup_failure` on every
+  PR. It runs from main without PR code, looks the PR up through the GitHub
+  API and reads only allow-listed values and at most 1 MiB of diff from the
+  artifacts. Output Delta now starts on every PR so the comment is still
+  posted when no output-delta input changed; its jobs skip in that case.
+
+## [0.5.0-rc.21] — Pre-release
+
+### CI
+
+- Security scanner findings and errors are now advisory: they produce warnings
+  and one current-head PR comment instead of failing CI. Build, test, lint,
+  REUSE and license gates stay blocking. Dependency tracking uses native GitHub
+  Dependabot only; issue auto-close is disabled (#609).
+
+## [0.5.0-rc.20] — Pre-release
+
+### Security
+
+- Build with Go 1.26.10. Go 1.26.9 is affected by CVE-2026-111943 in the
+  crypto/x509 standard library package (fixed in 1.26.10) (#608).
+
+## [0.5.0-rc.19] — Pre-release
+
+No GitHub release was published for this tag: the release image scan failed.
+rc.20 (Go 1.26.10, CVE-2026-111943) passed it.
+
 ### Security
 
 - Build with Go 1.26.9 and golang.org/x/net 0.61.0. Go 1.26.6 is affected by
   standard library vulnerabilities in net/http, html/template, net/textproto
   and crypto/tls (GO-2026-6617 and others, fixed in 1.26.9); x/net 0.59.0 is
-  affected by GO-2026-6617 (fixed in 0.60.0).
+  affected by GO-2026-6617 (fixed in 0.60.0) (#606).
 
-### Fixed
+### Changed
 
-- Select compatible namespace ownership on CREATE using the request name and
-  submitted labels instead of merging alternative selector grants. Reject
-  ambiguous derivation so multiple pinned add-on terms cannot choose the wrong
-  add-on identity based on selector order.
-- Preserve exact-ownership ServiceAccount namespace UPDATE fallback when a
-  subject-matching BindDefinition only contains unrelated namespace selectors.
-  Unchanged updates no longer derive labels from selectors that do not match.
-- Give add-on ownership the same non-platform migration behavior as third-party
-  ownership: protected-label bypass principals with TDG migration enabled can
-  reclassify among tenant, third-party and add-on categories, replacing identity
-  labels. Legacy non-platform namespaces can be adopted as add-ons; platform
-  transitions and ordinary-user reclassification remain denied.
-- Require BindDefinition and RestrictedBindDefinition namespace-selector terms
-  targeting add-ons to pin a single non-empty add-on name. Broad owner
-  `Exists`/`NotIn` terms must pin an identity or explicitly exclude add-ons.
-  Namespace webhooks independently block unpinned selectors for add-on
-  operations, including legacy BindDefinitions and unchanged ownership updates.
-  **Security tightening:** replace broad add-on grants with separate pinned
-  terms before upgrading; metadata-only spec-validation fast paths remain.
-- Let BindDefinitions become ready after applying bindings for explicitly external
-  ServiceAccounts, even before their provider creates them. Missing external
-  subjects remain visible in status without deadlocking providers that depend on
-  their RBAC being ready.
+- Dependency and GitHub Actions bumps (#602, #604, #607).
+
+## [0.5.0-rc.18] — Pre-release
+
+### Documentation
+
+- Removed internal deployment references, the architecture diagrams and an
+  unreferenced requirements document from the public repository; examples use
+  reserved domains. The release workflow reads the Artifactory location from
+  repository secrets (#597, #598).
+
+### Refactored
+
+- Reuse standard library and apimachinery helpers for collections and
+  conditions; remove test-only adapters and obsolete benchmark checks; use
+  native `actions/setup-go` Go version detection. No behavior change (#594,
+  #595, #596).
+
+## [0.5.0-rc.17] — Pre-release
+
+### Refactored
+
+- Adopt `t-caas-go-library/certrotation` for webhook certificate rotation (#589).
+- Remove redundant SSA tests and forwarding helpers left after the library
+  adoption (#593).
+
+## [0.5.0-rc.16] — Pre-release
 
 ### Added
 
 - Add `addon` namespace ownership with the `t-caas.telekom.com/addon` identity
   label, selector-derived ownership and ServiceAccount inheritance. Authorized
   updates preserve immutable ownership; add-on namespaces are not implicitly
-  deletion-protected.
+  deletion-protected (#592).
+
+### Fixed
+
+- Select compatible namespace ownership on CREATE using the request name and
+  submitted labels instead of merging alternative selector grants. Reject
+  ambiguous derivation so multiple pinned add-on terms cannot choose the wrong
+  add-on identity based on selector order (#592).
+- Preserve exact-ownership ServiceAccount namespace UPDATE fallback when a
+  subject-matching BindDefinition only contains unrelated namespace selectors.
+  Unchanged updates no longer derive labels from selectors that do not match
+  (#592).
+- Give add-on ownership the same non-platform migration behavior as third-party
+  ownership: protected-label bypass principals with TDG migration enabled can
+  reclassify among tenant, third-party and add-on categories, replacing identity
+  labels. Legacy non-platform namespaces can be adopted as add-ons; platform
+  transitions and ordinary-user reclassification remain denied (#592).
+- Require BindDefinition and RestrictedBindDefinition namespace-selector terms
+  targeting add-ons to pin a single non-empty add-on name. Broad owner
+  `Exists`/`NotIn` terms must pin an identity or explicitly exclude add-ons.
+  Namespace webhooks independently block unpinned selectors for add-on
+  operations, including legacy BindDefinitions and unchanged ownership updates.
+  **Security tightening:** replace broad add-on grants with separate pinned
+  terms before upgrading; metadata-only spec-validation fast paths remain (#592).
+
+### Refactored
+
+- Adopt the `t-caas-go-library` SSA, patch, rate-limit, namespace-selector and
+  discovery-tracker packages (#580, #590).
+
+## [0.5.0-rc.15] — Pre-release
+
+### Changed
+
+- Go dependency bumps (#591).
+
+## [0.5.0-rc.14] — Pre-release
+
+### Tests
+
+- Characterization tests for SSA, webhook/discovery and the certificate,
+  condition and tracing platform code ahead of the library migration (#586,
+  #587, #588).
+
+## [0.5.0-rc.13] — Pre-release
+
+### Refactored
+
+- Remove unused E2E, benchmark and cleanup helpers and prefer the standard
+  library (#581).
+
+### Changed
+
+- Dependency and GitHub Actions bumps (#583, #584, #585).
+
+### Documentation
+
+- Contributor guidance requires reuse of upstream libraries before writing
+  helpers (#582).
+
+## [0.5.0-rc.12] — Pre-release
+
+### Fixed
+
+- Let BindDefinitions become ready after applying bindings for explicitly external
+  ServiceAccounts, even before their provider creates them. Missing external
+  subjects remain visible in status without deadlocking providers that depend on
+  their RBAC being ready (#570).
+- Skip unchanged RoleBinding and ClusterRoleBinding applies when the
+  auth-operator field manager already owns the desired fields, so a steady-state
+  reconciliation sends no writes (#577).
+
+### Changed
+
+- Dependency and GitHub Actions bumps (#572, #573, #578, #579).
+
+## [0.5.0-rc.11] — Pre-release
+
+### Added
+
+- Authorization webhook bridge for BindDefinition RoleBindings opted in with
+  `spec.roleBindings[].authorizeBeforeBinding: true`: `/authorize` grants the
+  access before the RoleBinding exists. Opt-in CRD field and new metric; the
+  API-server authorization webhook must be configured separately (#567).
+
+### Security
+
+- Remove the vulnerable runtime tzdata layer, provide a writable metrics
+  directory for the scratch runtime image, and run release and security scans
+  with the current Trivy engine (#571).
+
+## [0.5.0-rc.10] — Pre-release
+
+No GitHub release was published for this tag; rc.11 repairs the release image
+and scans.
+
+### Changed
+
+- Dependency and GitHub Actions bumps, including `google.golang.org/grpc`
+  1.84.0 and `k8s.io/streaming` 0.37.1 (#560, #561, #562, #565).
+
+### Tests
+
+- End-to-end test for protected namespace admission and access with a custom
+  allowed label domain (#564).
+
+## [0.5.0-rc.9] — Pre-release
+
+### Added
+
 - Opt-in creator tracking through Kubernetes `MutatingAdmissionPolicy`, with
   creator and contributor annotations, protected update behavior, and native
   Kubernetes and Kyverno examples. Performance measurements and the default
-  decision remain pending; see `docs/creator-tracking.md`.
+  decision remain pending; see `docs/creator-tracking.md` (#536, #541, #542,
+  #544).
 - Namespace deletion protection: platform-owned namespaces
   (`t-caas.telekom.com/owner=platform`) and namespaces opted in via the
   `t-caas.telekom.com/deletion-protection=enabled` label can only be deleted
@@ -65,7 +444,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`kubernetes-admin`, `system:masters`, bypass ServiceAccounts) can no longer
   delete protected namespaces without the annotation, and the annotation never
   unlocks system namespaces; disable via
-  `namespaceDeletionProtection.enabled=false` for emergency rollback.
+  `namespaceDeletionProtection.enabled=false` for emergency rollback (#535).
+
+### Fixed
+
+- Accept the built-in `t-caas.telekom.com/protected` selector key even when
+  custom namespace-selector label domains replace the default (#563).
+- API discovery reports errors and empty results as unchanged, keeps the
+  previous cache on an empty refresh, and no longer duplicates core `v1`
+  entries (#549).
+
+### Changed
+
+- Dependency and GitHub Actions bumps (#537, #538, #539, #540, #545, #546,
+  #547, #548, #550, #551, #553, #555, #556, #558).
+
+### CI
+
+- Fix the scheduled tool update check for digest-pinned images, enable
+  indirect Go dependency updates, and keep `github.com/google/cel-go` below
+  0.32.0, which moved to the `cel.dev/cel-go` module path (#557, #559).
+
+## [0.5.0-rc.8] — Pre-release
+
+### Added
+
+- `spec.externalServiceAccountRefs` on BindDefinition: listed ServiceAccounts
+  are used as binding subjects but never created, adopted, updated or deleted
+  (#533).
+- Configurable namespace-selector label groups for BindDefinition and
+  RestrictedBindDefinition admission (webhook flag and Helm value), defaulting
+  to `t-caas.telekom.com` (#531).
+
+### Fixed
+
+- Keep BindDefinitions ready when an external SSA manager (for example Flux)
+  takes over label fields of a generated ServiceAccount: the ServiceAccount is
+  reclassified as external and the takeover is reported through a condition,
+  event, annotation and metric (#532).
+- Allow `t-caas.telekom.com/*` keys in BindDefinition namespace selectors so
+  releases using `t-caas.telekom.com/protected` can be rolled back (#530).
+- Evaluate `t-caas.telekom.com/protected` from the submitted Namespace on
+  CREATE, keep `DoesNotExist` selectors from authorizing protected namespaces,
+  and make the protected classification immutable for non-bypass identities
+  (#534).
+
+### Security
+
+- Build with Go 1.26.6 and golang.org/x/mod 0.40.0 for standard library
+  advisories and CVE-2026-56864/CVE-2026-56865 (#529).
+
+### Changed
+
+- Dependency, base image and GitHub Actions bumps (#524, #525, #526, #527, #528).
 
 ## [0.5.0-rc.7] — Pre-release
 
@@ -246,7 +677,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CI release workflows for SBOM attestation and image signature verification
 
-[Unreleased]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.7...HEAD
+[Unreleased]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.21...HEAD
+[0.5.0-rc.21]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.20...v0.5.0-rc.21
+[0.5.0-rc.20]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.19...v0.5.0-rc.20
+[0.5.0-rc.19]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.18...v0.5.0-rc.19
+[0.5.0-rc.18]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.17...v0.5.0-rc.18
+[0.5.0-rc.17]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.16...v0.5.0-rc.17
+[0.5.0-rc.16]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.15...v0.5.0-rc.16
+[0.5.0-rc.15]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.14...v0.5.0-rc.15
+[0.5.0-rc.14]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.13...v0.5.0-rc.14
+[0.5.0-rc.13]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.12...v0.5.0-rc.13
+[0.5.0-rc.12]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.11...v0.5.0-rc.12
+[0.5.0-rc.11]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.10...v0.5.0-rc.11
+[0.5.0-rc.10]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.9...v0.5.0-rc.10
+[0.5.0-rc.9]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.8...v0.5.0-rc.9
+[0.5.0-rc.8]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.7...v0.5.0-rc.8
 [0.5.0-rc.7]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.6...v0.5.0-rc.7
 [0.5.0-rc.6]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.5...v0.5.0-rc.6
 [0.5.0-rc.5]: https://github.com/telekom/auth-operator/compare/v0.5.0-rc.4...v0.5.0-rc.5

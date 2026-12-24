@@ -59,11 +59,18 @@
       "additionalProperties": false,
       "properties": {
         "logLevel": {
-          "type": "integer",
-          "description": "Log verbosity level (0-9, higher is more verbose).",
-          "minimum": 0,
-          "maximum": 9,
+          "description": "Log verbosity (0-9, higher is more verbose, rendered as --verbosity) or a named level (error, warn, info, debug, rendered as --log-level).",
+          "oneOf": [
+            { "type": "integer", "minimum": 0, "maximum": 9 },
+            { "type": "string", "enum": ["error", "warn", "info", "debug"] }
+          ],
           "default": 2
+        },
+        "logFormat": {
+          "type": "string",
+          "description": "Log output format: text (klog, default) or json (one JSON object per line).",
+          "enum": ["text", "json"],
+          "default": "text"
         }
       }
     },
@@ -172,6 +179,12 @@
           "description": "Number of concurrent reconcilers for RestrictedRoleDefinition controller (0 to disable).",
           "minimum": 0,
           "default": 5
+        },
+        "namespaceStatusConcurrency": {
+          "type": "integer",
+          "description": "Number of concurrent reconcilers reporting the AuthOperatorRoleBindingsReady namespace condition (0 to disable).",
+          "minimum": 0,
+          "default": 1
         },
         "impersonation": {
           "type": "object",
@@ -376,6 +389,30 @@
           "enum": ["true", "false", true, false],
           "default": "false"
         },
+        "strictSANamespaceOwnership": {
+          "type": ["string", "boolean"],
+          "description": "On Namespace CREATE, authorize ServiceAccounts through BindDefinition namespace grants and do not let them inherit hosting-namespace ownership, even without any grant, unless the ServiceAccount carries the inherit-hosting-namespace-ownership annotation. Set to false to restore the previous inheritance. Transitional escape hatch; may be removed in a future release.",
+          "enum": ["true", "false", true, false],
+          "default": "true"
+        },
+        "emergencyNamespaceTenant": {
+          "type": "string",
+          "description": "The cluster's own tenant. Emergency namespace authorization (use on escalationguards/platform-emergency) admits only tenant namespaces whose t-caas.telekom.com/tenant label equals it; empty admits none.",
+          "pattern": "^$|^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)$",
+          "default": ""
+        },
+        "emergencyNamespaceCrossTenant": {
+          "type": ["string", "boolean"],
+          "description": "Let emergency namespace authorization admit every tenant's namespaces, as in v0.5.0-rc.22 to rc.24. Transitional escape hatch; may be removed in a future release.",
+          "enum": ["true", "false", true, false],
+          "default": "false"
+        },
+        "inheritHostingNamespaceOwnershipGuard": {
+          "type": "string",
+          "description": "ValidatingAdmissionPolicy that lets only kubernetes-admin and system:masters set, change or remove the t-caas.telekom.com/inherit-hosting-namespace-ownership ServiceAccount annotation: auto (render when the cluster supports it), enabled (always render), or disabled (annotation unguarded).",
+          "enum": ["auto", "enabled", "disabled"],
+          "default": "auto"
+        },
         "bindDefinitionNamespaceSelectorLabelGroups": {
           "type": "array",
           "description": "DNS label key domains allowed in BindDefinition namespace selectors.",
@@ -402,6 +439,16 @@
           "description": "Explicit insecure opt-out that allows /authorize requests without bearer-token authentication when no token Secret is configured. Keep false for production.",
           "default": false
         },
+        "disableAuthorizeRequestChecks": {
+          "type": "boolean",
+          "description": "Disable the POST-only (405) and application/json Content-Type (415) checks on /authorize. Transitional; may be removed in a future release.",
+          "default": false
+        },
+        "tlsGoDefaults": {
+          "type": "boolean",
+          "description": "Use Go's default TLS settings for the webhook server instead of TLS 1.2+ with pinned ECDHE AES-GCM/ChaCha20-Poly1305 cipher suites. Transitional; may be removed in a future release.",
+          "default": false
+        },
         "authorizeAuth": {
           "type": "object",
           "description": "Optional bearer-token authentication for /authorize callers.",
@@ -419,6 +466,55 @@
               "default": "token"
             }
           }
+        },
+        "certificates": {
+          "type": "object",
+          "description": "Lifetimes of the certificates the cert rotator generates, as Go durations. Empty keeps the default. The webhook server refuses to start unless checkInterval < renewBefore < certValidity <= caValidity.",
+          "additionalProperties": false,
+          "properties": {
+            "caValidity": { "type": "string", "pattern": "^$|^\\+?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+$", "default": "", "description": "Lifetime of a CA the rotator generates (default 87600h). Does not apply to a CA provided in certificateAuthority." },
+            "certValidity": { "type": "string", "pattern": "^$|^\\+?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+$", "default": "", "description": "Lifetime of the serving certificate (default 8760h)." },
+            "renewBefore": { "type": "string", "pattern": "^$|^\\+?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+$", "default": "", "description": "Renew the CA and the serving certificate this long before they expire (default 2160h)." },
+            "checkInterval": { "type": "string", "pattern": "^$|^\\+?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+$", "default": "", "description": "How often the rotator checks the certificates (default 12h)." }
+          }
+        },
+        "certificateAuthority": {
+          "type": "object",
+          "description": "PEM CA used by the cert rotator instead of a self-generated one. Must be a self-signed CA with DNS name \"cert\", valid for longer than certificates.renewBefore (default 90 days); otherwise the rotator replaces it. Its validity is its own; certificates.caValidity does not change it. The private key must be a PKCS#1 RSA key, otherwise the rotator cannot issue the serving certificate.",
+          "additionalProperties": false,
+          "properties": {
+            "certificate": {
+              "type": "string",
+              "description": "PEM-encoded CA certificate.",
+              "default": ""
+            },
+            "privateKey": {
+              "type": "string",
+              "description": "PEM-encoded PKCS#1 RSA private key (-----BEGIN RSA PRIVATE KEY-----) for the CA certificate.",
+              "pattern": "^(\\s*-----BEGIN RSA PRIVATE KEY-----|$)",
+              "default": ""
+            },
+            "additionalTrustedCertificates": {
+              "type": "string",
+              "description": "PEM-encoded CA certificates the webhook configurations trust in addition to certificate, for example the previous CA during a staged CA rotation. Requires certificate.",
+              "pattern": "^(\\s*-----BEGIN CERTIFICATE-----|$)",
+              "default": ""
+            }
+          },
+          "allOf": [
+            {
+              "if":   { "properties": { "certificate": { "minLength": 1 } }, "required": ["certificate"] },
+              "then": { "properties": { "privateKey":  { "minLength": 1 } }, "required": ["privateKey"] }
+            },
+            {
+              "if":   { "properties": { "privateKey":  { "minLength": 1 } }, "required": ["privateKey"] },
+              "then": { "properties": { "certificate": { "minLength": 1 } }, "required": ["certificate"] }
+            },
+            {
+              "if":   { "properties": { "additionalTrustedCertificates": { "minLength": 1 } }, "required": ["additionalTrustedCertificates"] },
+              "then": { "properties": { "certificate": { "minLength": 1 } }, "required": ["certificate"] }
+            }
+          ]
         },
         "podDisruptionBudget": {
           "type": "object",
@@ -571,6 +667,72 @@
           "description": "ValidatingAdmissionPolicy rendering mode: auto (render when the cluster supports it), enabled (always render), or disabled (webhook-only enforcement).",
           "enum": ["auto", "enabled", "disabled"],
           "default": "auto"
+        }
+      }
+    },
+    "podDeletionGuard": {
+      "type": "object",
+      "description": "Node-scoped pod deletion guard for delegated identities: a guarded Pod DELETE is allowed only on the node and for the user named in the target ConfigMap; a missing or unreadable ConfigMap denies. Scoped by webhook matchConditions.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Render the guard webhook and enable its handler.",
+          "default": false
+        },
+        "configMap": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": { "type": "string", "description": "Namespace of the target ConfigMap (must exist; the chart creates a Role there).", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63, "default": "kube-system" },
+            "name": { "type": "string", "description": "Name of the target ConfigMap; required when enabled.", "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", "maxLength": 253, "default": "" },
+            "nodeKey": { "type": "string", "pattern": "^[-._a-zA-Z0-9]+$", "not": { "pattern": "^\\.\\.|^\\.$" }, "maxLength": 253, "description": "Data key holding the node name. Must differ from the other key.", "default": "node" },
+            "userKey": { "type": "string", "pattern": "^[-._a-zA-Z0-9]+$", "not": { "pattern": "^\\.\\.|^\\.$" }, "maxLength": 253, "description": "Data key holding the username allowed to delete Pods on that node. Must differ from the other key.", "default": "user" }
+          }
+        },
+        "groups": {
+          "type": "array",
+          "description": "Guard requests whose user is in any of these groups.",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "usernames": {
+          "type": "array",
+          "description": "Guard requests of these usernames.",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "matchConditions": {
+          "type": "array",
+          "description": "Additional CEL matchConditions; all must match. Names are unique qualified names; at most 63 (the API server allows 64, one is generated from groups/usernames).",
+          "maxItems": 63,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "expression"],
+            "properties": {
+              "name": { "type": "string", "description": "A Kubernetes qualified name: optional DNS subdomain prefix and '/', then at most 63 characters.", "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$", "maxLength": 317 },
+              "expression": { "type": "string", "minLength": 1 }
+            }
+          },
+          "default": []
+        },
+        "namespaceSelector": {
+          "type": "object",
+          "description": "Webhook namespaceSelector.",
+          "default": {}
+        },
+        "objectSelector": {
+          "type": "object",
+          "description": "Webhook objectSelector.",
+          "default": {}
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "description": "Webhook timeout in seconds; failurePolicy is always Fail.",
+          "minimum": 1,
+          "maximum": 30,
+          "default": 5
         }
       }
     },

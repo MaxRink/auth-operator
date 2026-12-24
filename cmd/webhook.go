@@ -10,9 +10,11 @@ import (
 	"math"
 	"os"
 	"strings"
+	"time"
 
 	authorizationv1alpha1 "github.com/telekom/auth-operator/api/authorization/v1alpha1"
 	authorizationwebhook "github.com/telekom/auth-operator/internal/webhook/authorization"
+	webhookv1alpha1 "github.com/telekom/auth-operator/internal/webhook/authorization/v1alpha1"
 	"github.com/telekom/auth-operator/pkg/indexer"
 	"github.com/telekom/auth-operator/pkg/system"
 	"github.com/telekom/auth-operator/pkg/tracing"
@@ -20,6 +22,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"golang.org/x/time/rate"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/discovery"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -38,17 +42,35 @@ var (
 	certRotationSecretName                     string
 	certRotationValidatingWebhooks             []string
 	certRotationMutatingWebhooks               []string
+	webhookCAValidity                          time.Duration
+	webhookCertValidity                        time.Duration
+	webhookCertRenewBefore                     time.Duration
+	webhookCertCheckInterval                   time.Duration
 	enableTDGMigration                         bool
 	enableCAPIOperatorUpdateBypass             bool
+	strictSANamespaceOwnership                 bool
+	emergencyNamespaceScope                    authorizationwebhook.EmergencyNamespaceScope
 	authorizeRateLimit                         float64
 	authorizeRateBurst                         int
 	authorizeAuthTokenFile                     string
 	allowUnauthenticatedAuthorize              bool
+	disableAuthorizeRequestChecks              bool
+	webhookTLSGoDefaults                       bool
 	webhookLeaderElect                         bool
 	bindDefinitionNamespaceSelectorLabelGroups []string
 	namespaceDeletionProtection                bool
 	protectedNamespaces                        []string
+	podDeletionGuard                           podDeletionGuardConfig
 )
+
+// podDeletionGuardConfig configures the optional node-scoped pod deletion guard.
+type podDeletionGuardConfig struct {
+	Enabled   bool
+	Namespace string
+	Name      string
+	NodeKey   string
+	UserKey   string
+}
 
 // webhookCmd represents the webhook command.
 var webhookCmd = &cobra.Command{
@@ -69,6 +91,13 @@ ensuring authorization policies are enforced at creation time.`,
 			"namespace", namespace,
 			"bindDefinitionNamespaceSelectorLabelGroups", bindDefinitionNamespaceSelectorLabelGroups,
 		)
+		if err := validateEmergencyNamespaceTenant(emergencyNamespaceScope.Tenant); err != nil {
+			return err
+		}
+		certRotation := certRotationConfig()
+		if err := certRotation.Validate(); err != nil {
+			return fmt.Errorf("invalid webhook cert rotation flags: %w", err)
+		}
 		ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
 		defer cancel()
 
@@ -93,7 +122,7 @@ ensuring authorization policies are enforced at creation time.`,
 			c.NextProtos = []string{"http/1.1"}
 		}
 
-		tlsOpts := []func(*tls.Config){}
+		tlsOpts := webhookTLSOpts(webhookTLSGoDefaults)
 		if !enableHTTP2 {
 			tlsOpts = append(tlsOpts, disableHTTP2)
 		}
@@ -109,6 +138,9 @@ ensuring authorization policies are enforced at creation time.`,
 			return fmt.Errorf("unable to get kubeconfig: %w", err)
 		}
 
+		if err := podDeletionGuard.validate(); err != nil {
+			return err
+		}
 		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 			Scheme: scheme,
 			Metrics: metricsserver.Options{
@@ -140,19 +172,7 @@ ensuring authorization policies are enforced at creation time.`,
 		if !disableCertRotation && webhookCertsDir == "" {
 			return fmt.Errorf("unable to set up cert rotation: certs-dir is undefined. can't enable cert rotator")
 		}
-		certificatesReady, err := certrotation.AddRotator(ctx, mgr, certrotation.Config{
-			Disabled:               disableCertRotation,
-			Namespace:              namespace,
-			SecretName:             certRotationSecretName,
-			DNSName:                certRotationDNSName,
-			CertDir:                webhookCertsDir,
-			CAName:                 "cert",
-			CAOrganization:         "t-caas",
-			MutatingWebhooks:       certRotationMutatingWebhooks,
-			ValidatingWebhooks:     certRotationValidatingWebhooks,
-			RequireLeaderElection:  true,
-			RestartOnSecretRefresh: true,
-		})
+		certificatesReady, err := certrotation.AddRotator(ctx, mgr, certRotation)
 		if err != nil {
 			return fmt.Errorf("unable to set up cert rotation: %w", err)
 		}
@@ -179,9 +199,30 @@ ensuring authorization policies are enforced at creation time.`,
 	},
 }
 
+// certRotationConfig builds the webhook cert rotator config from the flags.
+func certRotationConfig() certrotation.Config {
+	return certrotation.Config{
+		Disabled:               disableCertRotation,
+		Namespace:              namespace,
+		SecretName:             certRotationSecretName,
+		DNSName:                certRotationDNSName,
+		CertDir:                webhookCertsDir,
+		CAName:                 "cert",
+		CAOrganization:         "t-caas",
+		MutatingWebhooks:       certRotationMutatingWebhooks,
+		ValidatingWebhooks:     certRotationValidatingWebhooks,
+		RequireLeaderElection:  true,
+		RestartOnSecretRefresh: true,
+		CAValidity:             webhookCAValidity,
+		CertValidity:           webhookCertValidity,
+		RenewBefore:            webhookCertRenewBefore,
+		CheckInterval:          webhookCertCheckInterval,
+	}
+}
+
 func configureWebhooks(ctx context.Context, mgr manager.Manager, tp *tracing.Provider) error {
 	log := ctrl.LoggerFrom(ctx).WithName("webhook-setup")
-	if err := authorizationv1alpha1.ValidateNamespaceAdmissionSelectorLabelGroups(bindDefinitionNamespaceSelectorLabelGroups); err != nil {
+	if err := webhookv1alpha1.ValidateNamespaceAdmissionSelectorLabelGroups(bindDefinitionNamespaceSelectorLabelGroups); err != nil {
 		return fmt.Errorf("invalid BindDefinition namespace selector label groups: %w", err)
 	}
 
@@ -210,6 +251,10 @@ func configureWebhooks(ctx context.Context, mgr manager.Manager, tp *tracing.Pro
 	authorizer.BearerToken = token
 	authorizer.BearerTokenFile = authorizeAuthTokenFile
 	authorizer.AllowUnauthenticatedAuthorize = allowUnauthenticatedAuthorize
+	authorizer.DisableRequestChecks = disableAuthorizeRequestChecks
+	if disableAuthorizeRequestChecks {
+		log.Info("/authorize method and Content-Type checks disabled (transitional opt-out)")
+	}
 	if allowUnauthenticatedAuthorize && authorizeAuthTokenFile == "" {
 		log.Info("allowing unauthenticated /authorize requests; configure --authorize-auth-token-file for production")
 	}
@@ -222,65 +267,95 @@ func configureWebhooks(ctx context.Context, mgr manager.Manager, tp *tracing.Pro
 	mgr.GetWebhookServer().Register("/authorize", authorizer)
 
 	log.Info("setting up RoleDefinition webhook")
-	if err := (&authorizationv1alpha1.RoleDefinition{}).SetupWebhookWithManager(mgr); err != nil {
+	if err := webhookv1alpha1.SetupRoleDefinitionWebhookWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create webhook for RoleDefinition: %w", err)
 	}
 
 	log.Info("setting up BindDefinition webhook")
-	if err := (&authorizationv1alpha1.BindDefinition{}).SetupWebhookWithManager(mgr, bindDefinitionNamespaceSelectorLabelGroups...); err != nil {
+	if err := webhookv1alpha1.SetupBindDefinitionWebhookWithManager(mgr, bindDefinitionNamespaceSelectorLabelGroups...); err != nil {
 		return fmt.Errorf("unable to create webhook for BindDefinition: %w", err)
 	}
+	if emergencyNamespaceScope.Tenant == "" && !emergencyNamespaceScope.AllowCrossTenant {
+		log.Info("WARNING: emergency namespace authorization disabled: --emergency-namespace-tenant unset")
+	}
+
 	// Setup Namespace mutator
 	log.Info("setting up Namespace mutator webhook",
 		"tdgMigration", enableTDGMigration,
-		"capiOperatorUpdateBypass", enableCAPIOperatorUpdateBypass)
+		"capiOperatorUpdateBypass", enableCAPIOperatorUpdateBypass,
+		"strictSANamespaceOwnership", strictSANamespaceOwnership,
+		"emergencyNamespaceTenant", emergencyNamespaceScope.Tenant,
+		"emergencyNamespaceCrossTenant", emergencyNamespaceScope.AllowCrossTenant)
 	decoder := admission.NewDecoder(mgr.GetScheme())
 	namespaceMutator := &authorizationwebhook.NamespaceMutator{
-		Client:                          mgr.GetClient(),
-		Reader:                          mgr.GetAPIReader(),
-		Decoder:                         decoder,
-		TDGMigration:                    enableTDGMigration,
-		DisableCAPIOperatorUpdateBypass: !enableCAPIOperatorUpdateBypass,
+		Client:                            mgr.GetClient(),
+		Reader:                            mgr.GetAPIReader(),
+		Decoder:                           decoder,
+		TDGMigration:                      enableTDGMigration,
+		DisableCAPIOperatorUpdateBypass:   !enableCAPIOperatorUpdateBypass,
+		DisableStrictSANamespaceOwnership: !strictSANamespaceOwnership,
+		Emergency:                         emergencyNamespaceScope,
 	}
 	mgr.GetWebhookServer().Register("/mutate-v1-namespace", &webhook.Admission{Handler: namespaceMutator})
 
 	// Setup Namespace validator
 	log.Info("setting up Namespace validator webhook",
 		"tdgMigration", enableTDGMigration,
-		"capiOperatorUpdateBypass", enableCAPIOperatorUpdateBypass)
+		"capiOperatorUpdateBypass", enableCAPIOperatorUpdateBypass,
+		"strictSANamespaceOwnership", strictSANamespaceOwnership,
+		"emergencyNamespaceTenant", emergencyNamespaceScope.Tenant,
+		"emergencyNamespaceCrossTenant", emergencyNamespaceScope.AllowCrossTenant)
 	namespaceValidator := &authorizationwebhook.NamespaceValidator{
-		Client:                          mgr.GetClient(),
-		Reader:                          mgr.GetAPIReader(),
-		Decoder:                         decoder,
-		TDGMigration:                    enableTDGMigration,
-		DisableCAPIOperatorUpdateBypass: !enableCAPIOperatorUpdateBypass,
-		DeletionProtection:              namespaceDeletionProtection,
-		ExtraProtectedNamespaces:        protectedNamespaces,
+		Client:                            mgr.GetClient(),
+		Reader:                            mgr.GetAPIReader(),
+		Decoder:                           decoder,
+		TDGMigration:                      enableTDGMigration,
+		DisableCAPIOperatorUpdateBypass:   !enableCAPIOperatorUpdateBypass,
+		DisableStrictSANamespaceOwnership: !strictSANamespaceOwnership,
+		Emergency:                         emergencyNamespaceScope,
+		DeletionProtection:                namespaceDeletionProtection,
+		ExtraProtectedNamespaces:          protectedNamespaces,
 	}
 	mgr.GetWebhookServer().Register("/validate-v1-namespace", &webhook.Admission{Handler: namespaceValidator})
 
 	// Setup WebhookAuthorizer validator
 	log.Info("setting up WebhookAuthorizer validating webhook")
-	if err := (&authorizationv1alpha1.WebhookAuthorizer{}).SetupWebhookWithManager(mgr); err != nil {
+	if err := webhookv1alpha1.SetupWebhookAuthorizerWebhookWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create webhook for WebhookAuthorizer: %w", err)
 	}
 
 	// Setup RBACPolicy validator
 	log.Info("setting up RBACPolicy validating webhook")
-	if err := (&authorizationv1alpha1.RBACPolicy{}).SetupWebhookWithManager(mgr); err != nil {
+	if err := webhookv1alpha1.SetupRBACPolicyWebhookWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create webhook for RBACPolicy: %w", err)
 	}
 
 	// Setup RestrictedBindDefinition validator
 	log.Info("setting up RestrictedBindDefinition validating webhook")
-	if err := (&authorizationv1alpha1.RestrictedBindDefinition{}).SetupWebhookWithManager(mgr, bindDefinitionNamespaceSelectorLabelGroups...); err != nil {
+	if err := webhookv1alpha1.SetupRestrictedBindDefinitionWebhookWithManager(mgr, bindDefinitionNamespaceSelectorLabelGroups...); err != nil {
 		return fmt.Errorf("unable to create webhook for RestrictedBindDefinition: %w", err)
 	}
 
 	// Setup RestrictedRoleDefinition validator
 	log.Info("setting up RestrictedRoleDefinition validating webhook")
-	if err := (&authorizationv1alpha1.RestrictedRoleDefinition{}).SetupWebhookWithManager(mgr); err != nil {
+	if err := webhookv1alpha1.SetupRestrictedRoleDefinitionWebhookWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create webhook for RestrictedRoleDefinition: %w", err)
+	}
+
+	if podDeletionGuard.Enabled {
+		log.Info("setting up pod deletion guard validating webhook",
+			"targetConfigMap", podDeletionGuard.Namespace+"/"+podDeletionGuard.Name,
+			"nodeKey", podDeletionGuard.NodeKey,
+			"userKey", podDeletionGuard.UserKey)
+		mgr.GetWebhookServer().Register("/validate-v1-pod-deletion-guard", &webhook.Admission{Handler: &authorizationwebhook.PodDeletionGuard{
+			// Live reads: a cleared, reassigned or deleted target takes effect at once,
+			// and an unreadable target denies (a cache would serve the last target).
+			Reader:    mgr.GetAPIReader(),
+			Decoder:   decoder,
+			ConfigMap: types.NamespacedName{Namespace: podDeletionGuard.Namespace, Name: podDeletionGuard.Name},
+			NodeKey:   podDeletionGuard.NodeKey,
+			UserKey:   podDeletionGuard.UserKey,
+		}})
 	}
 
 	log.Info("all webhooks configured successfully")
@@ -312,12 +387,32 @@ func init() {
 		[]string{}, "The mutating webhooks")
 	webhookCmd.Flags().StringSliceVar(&certRotationValidatingWebhooks, "cert-rotation-validating-webhook",
 		[]string{}, "The validating webhooks")
+	webhookCmd.Flags().DurationVar(&webhookCAValidity, "webhook-ca-validity", certrotation.DefaultCAValidity,
+		"Lifetime of a webhook CA generated by the cert rotator. Does not change the validity of a provided CA.")
+	webhookCmd.Flags().DurationVar(&webhookCertValidity, "webhook-cert-validity", certrotation.DefaultCertValidity,
+		"Lifetime of the webhook serving certificate generated by the cert rotator.")
+	webhookCmd.Flags().DurationVar(&webhookCertRenewBefore, "webhook-cert-renew-before", certrotation.DefaultRenewBefore,
+		"Renew the webhook CA and serving certificate this long before they expire. "+
+			"Must satisfy --webhook-cert-check-interval < --webhook-cert-renew-before < --webhook-cert-validity <= --webhook-ca-validity.")
+	webhookCmd.Flags().DurationVar(&webhookCertCheckInterval, "webhook-cert-check-interval", certrotation.DefaultCheckInterval,
+		"How often the cert rotator checks the webhook certificates for renewal.")
 
 	webhookCmd.Flags().BoolVar(&enableTDGMigration, "tdg-migration", false,
 		"If set, the legacy labels and behavior for TDG migration will be enabled.")
 	webhookCmd.Flags().BoolVar(&enableCAPIOperatorUpdateBypass, "capi-operator-update-bypass", false,
 		"Allow the capi-operator-manager ServiceAccount to skip BindDefinition authorization for Namespace UPDATE requests; "+
 			"disabled by default. Protected-label validation still runs when enabled.")
+	webhookCmd.Flags().BoolVar(&strictSANamespaceOwnership, "strict-sa-namespace-ownership", true,
+		"On Namespace CREATE, authorize a ServiceAccount through its BindDefinition namespace grants and do not "+
+			"inherit ownership from its hosting namespace, even without any grant, unless the ServiceAccount carries the "+
+			"t-caas.telekom.com/inherit-hosting-namespace-ownership=true annotation. Set to false to restore the previous inheritance for all "+
+			"ServiceAccounts. Transitional escape hatch; it may be removed in a future release.")
+	webhookCmd.Flags().StringVar(&emergencyNamespaceScope.Tenant, "emergency-namespace-tenant", "",
+		"The cluster's own tenant. Emergency namespace authorization (use on escalationguards/platform-emergency) "+
+			"admits only tenant namespaces whose t-caas.telekom.com/tenant label equals it; empty admits none.")
+	webhookCmd.Flags().BoolVar(&emergencyNamespaceScope.AllowCrossTenant, "emergency-namespace-cross-tenant", false,
+		"Let emergency namespace authorization admit every tenant's namespaces, as in v0.5.0-rc.22 to rc.24. "+
+			"Transitional escape hatch; it may be removed in a future release.")
 	webhookCmd.Flags().Float64Var(&authorizeRateLimit, "authorize-rate-limit", 0,
 		"Maximum sustained requests per second for the /authorize endpoint. Set to 0 to disable rate limiting.")
 	webhookCmd.Flags().IntVar(&authorizeRateBurst, "authorize-rate-burst", 200,
@@ -328,6 +423,12 @@ func init() {
 	webhookCmd.Flags().BoolVar(&allowUnauthenticatedAuthorize, "allow-unauthenticated-authorize", false,
 		"Allow /authorize requests without a bearer token when no authorize auth token file is configured. "+
 			"Insecure; use only for development or temporary migration.")
+	webhookCmd.Flags().BoolVar(&disableAuthorizeRequestChecks, "disable-authorize-request-checks", false,
+		"Disable the POST-only (405) and application/json Content-Type (415) checks on /authorize. "+
+			"Transitional; may be removed in a future release.")
+	webhookCmd.Flags().BoolVar(&webhookTLSGoDefaults, "webhook-tls-go-defaults", false,
+		"Use Go's default TLS settings for the webhook server instead of TLS 1.2+ with the pinned "+
+			"ECDHE AES-GCM/ChaCha20-Poly1305 cipher suites. Transitional; may be removed in a future release.")
 	webhookCmd.Flags().StringSliceVar(&bindDefinitionNamespaceSelectorLabelGroups, "binddefinition-namespace-selector-label-group",
 		[]string{authorizationv1alpha1.DefaultNamespaceAdmissionSelectorLabelGroup},
 		"DNS label group allowed in BindDefinition namespace admission selectors; repeat or comma-separate to allow multiple groups")
@@ -339,9 +440,76 @@ func init() {
 		"Additional namespace names that are unconditionally protected from deletion, "+
 			"on top of the built-in system namespaces; repeat or comma-separate for multiple names")
 
+	webhookCmd.Flags().BoolVar(&podDeletionGuard.Enabled, "pod-deletion-guard", false,
+		"Serve the node-scoped pod deletion guard at /validate-v1-pod-deletion-guard: a Pod DELETE that reaches it "+
+			"is allowed only on the node named in the target ConfigMap and only for the user named there; a missing "+
+			"or unreadable ConfigMap denies. Scope it to delegated identities with webhook matchConditions.")
+	webhookCmd.Flags().StringVar(&podDeletionGuard.Namespace, "pod-deletion-guard-configmap-namespace", "kube-system",
+		"Namespace of the pod deletion guard target ConfigMap.")
+	webhookCmd.Flags().StringVar(&podDeletionGuard.Name, "pod-deletion-guard-configmap-name", "",
+		"Name of the pod deletion guard target ConfigMap; required with --pod-deletion-guard.")
+	webhookCmd.Flags().StringVar(&podDeletionGuard.NodeKey, "pod-deletion-guard-node-key", "node",
+		"Target ConfigMap data key holding the node name.")
+	webhookCmd.Flags().StringVar(&podDeletionGuard.UserKey, "pod-deletion-guard-user-key", "user",
+		"Target ConfigMap data key holding the username allowed to delete Pods on that node.")
+
 	webhookCmd.Flags().BoolVar(&webhookLeaderElect, "leader-elect", false,
 		"Enable leader election for the webhook manager. Required when running "+
 			"multiple replicas with cert rotation to prevent concurrent Secret updates.")
+}
+
+// webhookTLSCipherSuites are the TLS 1.2 cipher suites the webhook server
+// accepts: ECDHE key exchange with AES-GCM or ChaCha20-Poly1305 only. Go does
+// not let TLS 1.3 suites be configured, so TLS 1.3 keeps Go's defaults.
+var webhookTLSCipherSuites = []uint16{
+	tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+	tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+	tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+	tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+	tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+	tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+}
+
+// webhookTLSOpts pins the webhook server to TLS 1.2+ and the approved TLS 1.2
+// cipher suites. goDefaults skips the pinning (transitional opt-out).
+func webhookTLSOpts(goDefaults bool) []func(*tls.Config) {
+	if goDefaults {
+		return []func(*tls.Config){}
+	}
+	return []func(*tls.Config){func(c *tls.Config) {
+		c.MinVersion = tls.VersionTLS12
+		c.CipherSuites = webhookTLSCipherSuites
+	}}
+}
+
+// validate rejects an enabled guard without a usable target ConfigMap.
+func (c podDeletionGuardConfig) validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if errs := validation.IsDNS1123Subdomain(c.Name); len(errs) > 0 {
+		return fmt.Errorf("invalid --pod-deletion-guard-configmap-name %q: %s", c.Name, strings.Join(errs, "; "))
+	}
+	if errs := validation.IsDNS1123Label(c.Namespace); len(errs) > 0 {
+		return fmt.Errorf("invalid --pod-deletion-guard-configmap-namespace %q: %s", c.Namespace, strings.Join(errs, "; "))
+	}
+	for flag, key := range map[string]string{"--pod-deletion-guard-node-key": c.NodeKey, "--pod-deletion-guard-user-key": c.UserKey} {
+		if errs := validation.IsConfigMapKey(key); len(errs) > 0 {
+			return fmt.Errorf("invalid %s %q: %s", flag, key, strings.Join(errs, "; "))
+		}
+	}
+	if c.NodeKey == c.UserKey {
+		return fmt.Errorf("--pod-deletion-guard-node-key and --pod-deletion-guard-user-key must differ")
+	}
+	return nil
+}
+
+// validateEmergencyNamespaceTenant rejects a tenant that no tenant label can carry.
+func validateEmergencyNamespaceTenant(tenant string) error {
+	if errs := validation.IsValidLabelValue(tenant); len(errs) > 0 {
+		return fmt.Errorf("invalid --emergency-namespace-tenant %q: %s", tenant, strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // validateRateLimitFlags validates rate-limit and burst flag values.
