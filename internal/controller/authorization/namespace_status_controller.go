@@ -25,7 +25,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -112,7 +111,7 @@ func NewNamespaceStatusReconciler(
 func (r *NamespaceStatusReconciler) SetupWithManager(mgr ctrl.Manager, concurrency int) error {
 	b := ctrl.NewControllerManagedBy(mgr).
 		Named("namespacestatus").
-		WithOptions(controller.TypedOptions[reconcile.Request]{MaxConcurrentReconciles: concurrency}).
+		WithOptions(controllerOptions(concurrency)).
 		// Reuse the label/phase predicate so our own status writes don't retrigger us.
 		For(&corev1.Namespace{}, builder.WithPredicates(namespaceLabelOrPhaseChangePredicate())).
 		Watches(&rbacv1.RoleBinding{},
@@ -142,6 +141,7 @@ func (r *NamespaceStatusReconciler) SetupWithManager(mgr ctrl.Manager, concurren
 type definitionStatusSummary struct {
 	observedGeneration  int64
 	needsIntervention   bool
+	retrying            bool
 	hasPolicyViolations bool
 	policyUnavailable   bool
 }
@@ -152,11 +152,13 @@ func summarizeDefinitionStatus(obj client.Object) definitionStatusSummary {
 		return definitionStatusSummary{
 			observedGeneration: def.Status.ObservedGeneration,
 			needsIntervention:  definitionNeedsIntervention(def),
+			retrying:           isRetrying(def),
 		}
 	case *authorizationv1alpha1.RestrictedBindDefinition:
 		return definitionStatusSummary{
 			observedGeneration:  def.Status.ObservedGeneration,
 			needsIntervention:   definitionNeedsIntervention(def),
+			retrying:            isRetrying(def),
 			hasPolicyViolations: len(def.Status.PolicyViolations) > 0,
 			policyUnavailable:   reportsPolicyUnavailable(def),
 		}
@@ -501,7 +503,8 @@ func (r *NamespaceStatusReconciler) expectedRoleBindings(ctx context.Context, ns
 		}
 		upToDate := bd.Status.ObservedGeneration == bd.Generation
 		// Status from an older generation may describe a failure the new spec already fixed; its claims stay Pending.
-		if expandNamespaceBindings(bd, bd.Spec.TargetName, upToDate, bd.Spec.Subjects, bd.Spec.RoleBindings, ns, expected) &&
+		// So do the claims of a retried definition: its RoleBindings may still grant access to a removed subject.
+		if expandNamespaceBindings(bd, bd.Spec.TargetName, upToDate && !isRetrying(bd), bd.Spec.Subjects, bd.Spec.RoleBindings, ns, expected) &&
 			upToDate && definitionNeedsIntervention(bd) {
 			failed = append(failed, definitionRef(bd))
 		}
@@ -544,7 +547,7 @@ func (r *NamespaceStatusReconciler) expandRestrictedBindDefinition(ctx context.C
 	}
 	// The policy is live here, so a missing/deleting-policy status is stale until the definition re-evaluates it.
 	upToDate := rbd.Status.ObservedGeneration == rbd.Generation && !reportsPolicyUnavailable(rbd)
-	if !expandNamespaceBindings(rbd, rbd.Spec.TargetName, upToDate, rbd.Spec.Subjects, rbd.Spec.RoleBindings, ns, expected) ||
+	if !expandNamespaceBindings(rbd, rbd.Spec.TargetName, upToDate && !isRetrying(rbd), rbd.Spec.Subjects, rbd.Spec.RoleBindings, ns, expected) ||
 		!upToDate {
 		return false, nil
 	}
@@ -885,7 +888,7 @@ type expectedRoleBinding struct {
 	Name          string
 	RoleRef       rbacv1.RoleRef
 	Owner         client.Object // *BindDefinition or *RestrictedBindDefinition
-	OwnerUpToDate bool          // owner's status.observedGeneration == generation
+	OwnerUpToDate bool          // owner has reconciled its current generation without an error
 	Subjects      []rbacv1.Subject
 }
 
@@ -932,7 +935,7 @@ func roleBindingSatisfies(rb *rbacv1.RoleBinding, exp expectedRoleBinding) bool 
 	return rb.DeletionTimestamp.IsZero() &&
 		rb.RoleRef == exp.RoleRef && // immutable; controller recreates the binding on change
 		hasControllerOwnerRef(rb, exp.Owner) && // same-name binding created by someone else doesn't count
-		exp.OwnerUpToDate && // owner has processed its current spec
+		exp.OwnerUpToDate && // owner has applied its current spec
 		hasSubjects(rb.Subjects, exp.Subjects)
 }
 

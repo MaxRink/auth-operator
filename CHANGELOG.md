@@ -83,6 +83,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** RoleDefinition, BindDefinition, RBACPolicy,
+  RestrictedRoleDefinition and RestrictedBindDefinition are no longer
+  `Stalled` after an error that the controller retries, such as a forbidden,
+  conflicting or timed out API request. They report `Reconciling=True` with the
+  new reason `Retrying` and stay `Ready=False`. Helm and Flux therefore keep
+  waiting instead of failing at once, and the namespace condition
+  `AuthOperatorRoleBindingsReady` reports `AuthOperatorRoleBindingsPending`
+  instead of `AuthOperatorRoleBindingsFailed` for such errors. `Stalled` remains for errors
+  that need a person, such as ownership conflicts, invalid specs and missing
+  permissions of an impersonated ServiceAccount. Alerts that match `Stalled`
+  for API errors must also match the reason `Retrying`, or use
+  `auth_operator_reconcile_total{result="error"}`, which is unchanged.
+  The condition message names the kind of error, also for ownership conflicts,
+  rate limiting and API server errors.
 - A BindDefinition blocked by `missing-role-policy: error` reports `Stalled`
   with reason `MissingRoleRefs` instead of `Error`.
 - `auth-operator` reports command errors (for example a missing kubeconfig)
@@ -106,7 +120,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pkg/conditions` aliases them. Webhook paths, manifests and admission
   behavior are unchanged.
 
+### Fixed
+
+- Creating a BindDefinition or RoleDefinition right after its CRD no longer
+  fails for up to 30 seconds with `cannot set blockOwnerDeletion in this case
+  because cannot find RESTMapping` on API servers that run the
+  `OwnerReferencesPermissionEnforcement` admission plugin. The owner references
+  on generated ClusterRoles, Roles, ClusterRoleBindings and RoleBindings now set
+  `blockOwnerDeletion: false`, as those of the restricted kinds already do. The
+  first reconcile after the upgrade updates each existing object once.
+- A healthy, unchanged WebhookAuthorizer no longer stops matching for up to 60
+  seconds at a time. The periodic reconcile wrote `Ready=False` and could lose
+  the following `Ready=True` write to a stale cache; meanwhile the authorization
+  webhook skipped the authorizer, including its `deniedPrincipals` and
+  `impersonationVerbPolicy: Deny`. An authorizer that is Ready for its current
+  generation now stays Ready while it is re-validated.
+- A BindDefinition that keeps failing is retried with exponential backoff. The
+  controller reacted to its own status writes, so it started the next attempt at
+  once and sent hundreds of requests per second. Changes of the spec, labels and
+  annotations, deletion, and changes of generated ClusterRoleBindings and
+  RoleBindings are still handled at once. ServiceAccounts are corrected at the
+  next periodic reconcile, as before, and now so is a status or finalizer edited
+  by hand: within 60 seconds, or up to 5 minutes while referenced roles are
+  missing.
+- All RBAC controllers retry a failed object at least every 60 seconds. The
+  backoff grew to 1000 seconds, so a refused removal of access could stay in
+  place for up to 17 minutes after the cause was gone.
+
 ### Security
+
+- **BREAKING:** RoleDefinition and RestrictedRoleDefinition now honor
+  `restrictedResources[].verbs` instead of excluding every matching resource
+  regardless of its verbs (#671). Valid explicit lists retain unlisted
+  permissions, including non-connect subresource permissions. As a safety
+  exception, any matching resource restriction fully excludes `exec`, `attach`,
+  `portforward` and `proxy` subresources, even for partial verb lists.
+
+  **Upgrade note:** audit resource restrictions before upgrading. Use
+  `verbs: ["*"]` where full exclusion is intended. Matching resource restrictions
+  can remove intended connect access; audit generated roles and other RBAC grants.
+  The schema requires `verbs`; do not omit it.
+  Discovery adds `bind` and `escalate` to `roles` and `clusterroles`, even
+  though `kubectl api-resources` does not show them. Read-only RBAC restrictions
+  must exclude these verbs as well as ordinary writes, or use `["*"]` for full
+  exclusion. `bind` plus permission to create ClusterRoleBindings can allow
+  binding `cluster-admin`.
+  RestrictedRoleDefinitions using valid explicit verb lists to satisfy a policy's
+  `forbiddenResources` become noncompliant and have their owned RBAC deleted;
+  replace those lists with `["*"]` before upgrading. Partial restrictions can
+  also violate `forbiddenResourceVerbs` and cause owned RBAC deletion; ensure
+  applicable restrictions cover every forbidden verb, or use `["*"]` for full
+  exclusion. Partial restrictions can also increase the generated rule count
+  beyond `roleLimits.maxRulesPerRole`, making the RestrictedRoleDefinition
+  noncompliant and deleting its owned role. Check affected definitions against
+  their policy limits in staging with comparable API discovery before upgrading.
+  Use `["*"]` where full exclusion is intended, or review limits and permissions
+  with the policy owner. Admission validates resource
+  restriction verbs against the `restrictedVerbs` grammar and 63-character limit,
+  and warns about partial read restrictions, about entries that may leave `bind` or
+  `escalate`, and about verbs that Kubernetes does not use. A list such as `[read]`
+  no longer excludes anything. Existing entries containing invalid verbs
+  exclude the entire matching resource and generate a warning on update. A
+  discovered `"*"` verb is omitted when any matching verb restriction applies.
 
 - **BREAKING:** emergency namespace authorization (`use` on
   `escalationguards.breakglass.t-caas.telekom.com/platform-emergency`, #616)

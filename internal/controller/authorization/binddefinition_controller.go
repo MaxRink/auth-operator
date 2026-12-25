@@ -23,7 +23,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -176,11 +175,15 @@ func (r *BindDefinitionReconciler) SetupWithManager(mgr ctrl.Manager, concurrenc
 		r.reader = mgr.GetAPIReader()
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		// control BindDefinitions
-		For(&authorizationv1alpha1.BindDefinition{}).
-		WithOptions(controller.TypedOptions[reconcile.Request]{
-			MaxConcurrentReconciles: concurrency,
-		}).
+		// Skip status-only updates: our own status writes would trigger the next attempt at once and bypass the
+		// backoff. Labels are copied to the bindings and annotations hold settings such as missing-role-policy,
+		// but neither changes the generation. A deletion request does.
+		For(&authorizationv1alpha1.BindDefinition{}, builder.WithPredicates(predicate.Or(
+			predicate.GenerationChangedPredicate{},
+			predicate.LabelChangedPredicate{},
+			predicate.AnnotationChangedPredicate{},
+		))).
+		WithOptions(controllerOptions(concurrency)).
 		// watch namespaces to:
 		// - refresh bindings when labels change
 		// - remove finalizers of owned resources during termination
@@ -469,7 +472,7 @@ func (r *BindDefinitionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if _, err := librarypatch.EnsureFinalizer(ctx, r.client, bindDefinition, authorizationv1alpha1.BindDefinitionFinalizer); err != nil {
 			logger.Error(err, "Failed to add finalizer",
 				"bindDefinition", bindDefinition.Name)
-			r.markStalled(ctx, bindDefinition, err)
+			r.markFailed(ctx, bindDefinition, err)
 			metrics.ReconcileTotal.WithLabelValues(metrics.ControllerBindDefinition, metrics.ResultError).Inc()
 			metrics.ReconcileErrors.WithLabelValues(metrics.ControllerBindDefinition, metrics.ErrorTypeAPI).Inc()
 			return ctrl.Result{}, fmt.Errorf("add finalizer to BindDefinition %s: %w", bindDefinition.Name, err)
@@ -487,7 +490,7 @@ func (r *BindDefinitionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	namespaceSet, perRoleBindingNamespaces, missingTargetNamespaces, err := r.collectNamespaces(ctx, bindDefinition)
 	if err != nil {
 		logger.Error(err, "Unable to collect namespaces", "bindDefinitionName", bindDefinition.Name)
-		r.markStalled(ctx, bindDefinition, err)
+		r.markFailed(ctx, bindDefinition, err)
 		metrics.ReconcileTotal.WithLabelValues(metrics.ControllerBindDefinition, metrics.ResultError).Inc()
 		metrics.ReconcileErrors.WithLabelValues(metrics.ControllerBindDefinition, metrics.ErrorTypeAPI).Inc()
 		return ctrl.Result{}, fmt.Errorf("collect namespaces for BindDefinition %s: %w", bindDefinition.Name, err)
@@ -523,7 +526,7 @@ func (r *BindDefinitionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		logger.Error(err, "Failed to compute desired BindDefinition resource keys",
 			"bindDefinition", bindDefinition.Name)
-		r.markStalled(ctx, bindDefinition, err)
+		r.markFailed(ctx, bindDefinition, err)
 		metrics.ReconcileTotal.WithLabelValues(metrics.ControllerBindDefinition, metrics.ResultError).Inc()
 		metrics.ReconcileErrors.WithLabelValues(metrics.ControllerBindDefinition, metrics.ErrorTypeAPI).Inc()
 		return ctrl.Result{}, err
@@ -531,7 +534,7 @@ func (r *BindDefinitionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.pruneStaleBindingResources(ctx, bindDefinition, desiredCRBs, desiredRBs, r.client); err != nil {
 		logger.Error(err, "Failed to prune stale BindDefinition resources",
 			"bindDefinition", bindDefinition.Name)
-		r.markStalled(ctx, bindDefinition, err)
+		r.markFailed(ctx, bindDefinition, err)
 		metrics.ReconcileTotal.WithLabelValues(metrics.ControllerBindDefinition, metrics.ResultError).Inc()
 		metrics.ReconcileErrors.WithLabelValues(metrics.ControllerBindDefinition, metrics.ErrorTypeAPI).Inc()
 		return ctrl.Result{}, err
@@ -610,12 +613,12 @@ func (r *BindDefinitionReconciler) handleReconcileResourcesError(
 	}
 
 	if errors.Is(err, ErrMissingRoleRefs) {
-		return r.handleMissingRoleRefsError(ctx, bindDefinition, missingRoleRefCount, err)
+		return r.handleMissingRoleRefsError(ctx, bindDefinition, missingRoleRefCount)
 	}
 
 	logger.Error(err, "Error occurred in reconcileResources",
 		"bindDefinition", bindDefinition.Name)
-	r.markStalled(ctx, bindDefinition, err)
+	r.markFailed(ctx, bindDefinition, err)
 	metrics.ReconcileTotal.WithLabelValues(metrics.ControllerBindDefinition, metrics.ResultError).Inc()
 	metrics.ReconcileErrors.WithLabelValues(metrics.ControllerBindDefinition, metrics.ErrorTypeAPI).Inc()
 	return ctrl.Result{}, err
@@ -625,7 +628,6 @@ func (r *BindDefinitionReconciler) handleMissingRoleRefsError(
 	ctx context.Context,
 	bindDefinition *authorizationv1alpha1.BindDefinition,
 	missingRoleRefCount int,
-	err error,
 ) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("Reconciliation blocked by missing-role-policy=error",
@@ -635,15 +637,17 @@ func (r *BindDefinitionReconciler) handleMissingRoleRefsError(
 	if pruneErr := r.pruneStaleBindingResources(ctx, bindDefinition, map[string]struct{}{}, map[string]struct{}{}, r.client); pruneErr != nil {
 		logger.Error(pruneErr, "Failed to prune BindDefinition bindings after missing-role-policy=error",
 			"bindDefinition", bindDefinition.Name)
-		r.markStalled(ctx, bindDefinition, pruneErr)
+		r.markFailed(ctx, bindDefinition, pruneErr)
 		metrics.ReconcileTotal.WithLabelValues(metrics.ControllerBindDefinition, metrics.ResultError).Inc()
 		metrics.ReconcileErrors.WithLabelValues(metrics.ControllerBindDefinition, metrics.ErrorTypeAPI).Inc()
 		return ctrl.Result{}, fmt.Errorf("prune BindDefinition %s bindings after missing role refs: %w", bindDefinition.Name, pruneErr)
 	}
 
 	metrics.DeleteManagedResourceSeries(metrics.ControllerBindDefinition, bindDefinition.Name)
-	r.markStalledWithReason(ctx, bindDefinition,
-		authorizationv1alpha1.StalledReasonMissingRoleRefs, authorizationv1alpha1.StalledMessageMissingRoleRefs, err)
+	conditions.MarkStalled(bindDefinition, bindDefinition.Generation,
+		authorizationv1alpha1.StalledReasonMissingRoleRefs, authorizationv1alpha1.StalledMessageMissingRoleRefs,
+		"check operator logs for details")
+	r.applyFailureStatus(ctx, bindDefinition)
 	metrics.ReconcileTotal.WithLabelValues(metrics.ControllerBindDefinition, metrics.ResultDegraded).Inc()
 	return ctrl.Result{RequeueAfter: RoleRefRequeueInterval}, nil
 }
@@ -852,7 +856,6 @@ func (r *BindDefinitionReconciler) ensureClusterRoleBindings(
 		if err := r.checkBindingOwnership(ctx, bindDef, "ClusterRoleBinding", crbName, ""); err != nil {
 			conditions.MarkFalse(bindDef, authorizationv1alpha1.CreateCondition, bindDef.Generation,
 				authorizationv1alpha1.CreateReason, authorizationv1alpha1.CreateMessage)
-			r.applyStatusNonFatal(ctx, bindDef)
 			return err
 		}
 
@@ -879,7 +882,6 @@ func (r *BindDefinitionReconciler) ensureClusterRoleBindings(
 				"bindDefinitionName", bindDef.Name, "clusterRoleBindingName", crbName)
 			conditions.MarkFalse(bindDef, authorizationv1alpha1.CreateCondition, bindDef.Generation,
 				authorizationv1alpha1.CreateReason, authorizationv1alpha1.CreateMessage)
-			r.applyStatusNonFatal(ctx, bindDef)
 			return fmt.Errorf("ensure ClusterRoleBinding %s: %w", crbName, err)
 		}
 
@@ -907,8 +909,8 @@ func (r *BindDefinitionReconciler) ensureRoleBindings(
 	logger := log.FromContext(ctx)
 
 	if len(perRoleBindingNamespaces) != len(bindDef.Spec.RoleBindings) {
-		return fmt.Errorf("perRoleBindingNamespaces length (%d) does not match RoleBindings length (%d)",
-			len(perRoleBindingNamespaces), len(bindDef.Spec.RoleBindings))
+		return intervention(detailInternal, fmt.Errorf("perRoleBindingNamespaces length (%d) does not match RoleBindings length (%d)",
+			len(perRoleBindingNamespaces), len(bindDef.Spec.RoleBindings)))
 	}
 
 	for i, roleBinding := range bindDef.Spec.RoleBindings {
@@ -960,7 +962,6 @@ func (r *BindDefinitionReconciler) ensureSingleRoleBinding(
 	if err != nil {
 		conditions.MarkFalse(bindDef, authorizationv1alpha1.CreateCondition, bindDef.Generation,
 			authorizationv1alpha1.CreateReason, authorizationv1alpha1.CreateMessage)
-		r.applyStatusNonFatal(ctx, bindDef)
 		return err
 	}
 	if roleRefChangePending {
@@ -969,7 +970,6 @@ func (r *BindDefinitionReconciler) ensureSingleRoleBinding(
 	if err := r.checkBindingOwnership(ctx, bindDef, "RoleBinding", rbName, namespace); err != nil {
 		conditions.MarkFalse(bindDef, authorizationv1alpha1.CreateCondition, bindDef.Generation,
 			authorizationv1alpha1.CreateReason, authorizationv1alpha1.CreateMessage)
-		r.applyStatusNonFatal(ctx, bindDef)
 		return err
 	}
 
@@ -993,7 +993,6 @@ func (r *BindDefinitionReconciler) ensureSingleRoleBinding(
 			"bindDefinitionName", bindDef.Name, "roleBindingName", rbName, "namespace", namespace)
 		conditions.MarkFalse(bindDef, authorizationv1alpha1.CreateCondition, bindDef.Generation,
 			authorizationv1alpha1.CreateReason, authorizationv1alpha1.CreateMessage)
-		r.applyStatusNonFatal(ctx, bindDef)
 		return fmt.Errorf("ensure RoleBinding %s/%s: %w", namespace, rbName, err)
 	}
 
@@ -1048,8 +1047,8 @@ func (r *BindDefinitionReconciler) checkBindingOwnership(
 		authorizationv1alpha1.EventReasonOwnership, authorizationv1alpha1.EventActionReconcile,
 		"Target %s %s already exists and is not owned by BindDefinition %s (UID: %s)",
 		targetKind, targetName, bindDef.GetName(), bindDef.GetUID())
-	return fmt.Errorf("target %s %s already exists and is not owned by BindDefinition %s (UID: %s)",
-		targetKind, targetName, bindDef.GetName(), bindDef.GetUID())
+	return intervention(detailOwnershipConflict, fmt.Errorf("target %s %s already exists and is not owned by BindDefinition %s (UID: %s)",
+		targetKind, targetName, bindDef.GetName(), bindDef.GetUID()))
 }
 
 func (r *BindDefinitionReconciler) deleteOwnedRoleBindingOnRoleRefChange(
@@ -1097,14 +1096,14 @@ func bindDefinitionDesiredBindingKeys(
 
 	desiredRBs = make(map[string]struct{})
 	if len(perRoleBindingNamespaces) != len(bindDef.Spec.RoleBindings) {
-		return desiredCRBs, desiredRBs, fmt.Errorf("perRoleBindingNamespaces length (%d) does not match RoleBindings length (%d)",
-			len(perRoleBindingNamespaces), len(bindDef.Spec.RoleBindings))
+		return desiredCRBs, desiredRBs, intervention(detailInternal, fmt.Errorf("perRoleBindingNamespaces length (%d) does not match RoleBindings length (%d)",
+			len(perRoleBindingNamespaces), len(bindDef.Spec.RoleBindings)))
 	}
 
 	for i, roleBinding := range bindDef.Spec.RoleBindings {
 		if i >= len(perRoleBindingNamespaces) {
-			return desiredCRBs, desiredRBs, fmt.Errorf("perRoleBindingNamespaces length (%d) does not match RoleBindings length (%d)",
-				len(perRoleBindingNamespaces), len(bindDef.Spec.RoleBindings))
+			return desiredCRBs, desiredRBs, intervention(detailInternal, fmt.Errorf("perRoleBindingNamespaces length (%d) does not match RoleBindings length (%d)",
+				len(perRoleBindingNamespaces), len(bindDef.Spec.RoleBindings)))
 		}
 		targetNamespaces := perRoleBindingNamespaces[i] // #nosec G602 -- Length equality is checked above and guarded before this parallel-slice access.
 		for _, ns := range targetNamespaces {

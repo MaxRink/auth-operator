@@ -38,6 +38,7 @@ import (
 	"github.com/telekom/auth-operator/pkg/helpers"
 	"github.com/telekom/auth-operator/pkg/indexer"
 	"github.com/telekom/auth-operator/pkg/metrics"
+	"github.com/telekom/auth-operator/pkg/policy"
 )
 
 // --- Standard Go tests (no envtest) ---
@@ -459,7 +460,7 @@ func TestRRD_Reconcile_PolicyViolation(t *testing.T) {
 	g.Expect(c.Get(rrdCtx(), types.NamespacedName{Name: ownedRole.Name}, &deletedRole)).NotTo(Succeed())
 }
 
-func TestRRD_Reconcile_PolicyScopeSelectorGetError_MarksStalledAndRemovesOwnedRole(t *testing.T) {
+func TestRRD_Reconcile_PolicyScopeSelectorGetError_IsRetriedAndRemovesOwnedRole(t *testing.T) {
 	g := NewWithT(t)
 
 	pol := &authorizationv1alpha1.RBACPolicy{
@@ -536,8 +537,8 @@ func TestRRD_Reconcile_PolicyScopeSelectorGetError_MarksStalledAndRemovesOwnedRo
 
 	var updated authorizationv1alpha1.RestrictedRoleDefinition
 	g.Expect(c.Get(rrdCtx(), types.NamespacedName{Name: rrd.Name}, &updated)).To(Succeed())
-	g.Expect(conditions.IsStalled(&updated)).To(BeTrue())
-	g.Expect(conditions.GetReason(&updated, conditions.StalledConditionType)).To(Equal(string(authorizationv1alpha1.StalledReasonError)))
+	g.Expect(conditions.IsStalled(&updated)).To(BeFalse(), "a failed API request is retried")
+	g.Expect(conditions.GetReason(&updated, conditions.ReconcilingConditionType)).To(Equal(string(authorizationv1alpha1.ReconcilingReasonRetrying)))
 	g.Expect(updated.Status.RoleReconciled).To(BeFalse())
 }
 
@@ -963,7 +964,7 @@ func TestRRD_MarkStalled(t *testing.T) {
 	}
 
 	r, c := newRRDTestReconcilerFake(rrd)
-	r.rrdMarkStalled(rrdCtx(), rrd, fmt.Errorf("test err"))
+	r.rrdMarkFailed(rrdCtx(), rrd, intervention("test detail", fmt.Errorf("test err")))
 
 	var updated authorizationv1alpha1.RestrictedRoleDefinition
 	g.Expect(c.Get(rrdCtx(), types.NamespacedName{Name: "stall-rrd"}, &updated)).To(Succeed())
@@ -1588,6 +1589,47 @@ func TestRRD_NamespaceToRestrictedRoleDefinitions_FallbackWithoutIndex(t *testin
 	g.Expect(requests).To(Equal([]reconcile.Request{{NamespacedName: types.NamespacedName{Name: "fallback-rrd"}}}))
 }
 
+func TestRRD_PartialRestrictionCanExceedRuleLimit(t *testing.T) {
+	limit := int32(1)
+	limits := &authorizationv1alpha1.RoleLimits{MaxRulesPerRole: &limit}
+	resources := []metav1.APIResource{
+		{Name: "pods", Namespaced: true, Verbs: metav1.Verbs{"get", "list"}},
+		{Name: "secrets", Namespaced: true, Verbs: metav1.Verbs{"get", "list"}},
+	}
+
+	for _, tt := range []struct {
+		name        string
+		verbs       metav1.Verbs
+		wantRules   int
+		wantFailure bool
+	}{
+		{name: "full exclusion stays within limit", verbs: metav1.Verbs{"*"}, wantRules: 1},
+		{name: "partial exclusion exceeds limit", verbs: metav1.Verbs{"get"}, wantRules: 2, wantFailure: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			rrd := &authorizationv1alpha1.RestrictedRoleDefinition{
+				Spec: authorizationv1alpha1.RestrictedRoleDefinitionSpec{
+					ScopeNamespaced:     true,
+					RestrictedResources: []metav1.APIResource{{Name: "secrets", Verbs: tt.verbs}},
+				},
+			}
+			rules := make(map[string]*rbacv1.PolicyRule)
+			restrictions := policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources)
+			for _, resource := range resources {
+				rrdFilterResource(rrd, restrictions, schema.GroupVersion{Version: "v1"}, resource, nil, rules)
+			}
+			g.Expect(rules).To(HaveLen(tt.wantRules))
+			violation := policy.CheckMaxRulesPerRole(limits, len(rules))
+			if tt.wantFailure {
+				g.Expect(violation).NotTo(BeNil())
+			} else {
+				g.Expect(violation).To(BeNil())
+			}
+		})
+	}
+}
+
 func TestRRD_FilterResource_ScopeNamespacedTrueExcludesClusterScoped(t *testing.T) {
 	g := NewWithT(t)
 
@@ -1598,11 +1640,11 @@ func TestRRD_FilterResource_ScopeNamespacedTrueExcludesClusterScoped(t *testing.
 	}
 	rulesByKey := make(map[string]*rbacv1.PolicyRule)
 
-	rrdFilterResource(rrd, schema.GroupVersion{Version: "v1"},
+	rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Version: "v1"},
 		metav1.APIResource{Name: "pods", Namespaced: true, Verbs: metav1.Verbs{"get"}},
 		nil,
 		rulesByKey)
-	rrdFilterResource(rrd, schema.GroupVersion{Version: "v1"},
+	rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Version: "v1"},
 		metav1.APIResource{Name: "nodes", Namespaced: false, Verbs: metav1.Verbs{"get"}},
 		nil,
 		rulesByKey)
@@ -1635,11 +1677,11 @@ func TestRRD_FilterResource_RestrictedParentResourceExcludesSubresources(t *test
 		{Name: "pods/exec", Namespaced: true, Verbs: metav1.Verbs{"create"}},
 		{Name: "services", Namespaced: true, Verbs: metav1.Verbs{"get"}},
 	} {
-		rrdFilterResource(rrd, schema.GroupVersion{Version: "v1"}, res, nil, rulesByKey)
+		rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Version: "v1"}, res, nil, rulesByKey)
 	}
-	rrdFilterResource(rrd, schema.GroupVersion{Group: "apps", Version: "v1"},
+	rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Group: "apps", Version: "v1"},
 		metav1.APIResource{Name: "deployments", Namespaced: true, Verbs: metav1.Verbs{"get"}}, nil, rulesByKey)
-	rrdFilterResource(rrd, schema.GroupVersion{Group: "apps", Version: "v1"},
+	rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Group: "apps", Version: "v1"},
 		metav1.APIResource{Name: "deployments/scale", Namespaced: true, Verbs: metav1.Verbs{"update"}}, nil, rulesByKey)
 
 	resources := make([]string, 0, len(rulesByKey))
@@ -1667,9 +1709,9 @@ func TestRRD_FilterResource_RestrictedWildcardResourceExcludesAllResources(t *te
 		{Name: "pods/log", Namespaced: true, Verbs: metav1.Verbs{"get"}},
 		{Name: "services", Namespaced: true, Verbs: metav1.Verbs{"get"}},
 	} {
-		rrdFilterResource(rrd, schema.GroupVersion{Version: "v1"}, res, nil, rulesByKey)
+		rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Version: "v1"}, res, nil, rulesByKey)
 	}
-	rrdFilterResource(rrd, schema.GroupVersion{Group: "apps", Version: "v1"},
+	rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Group: "apps", Version: "v1"},
 		metav1.APIResource{Name: "deployments", Namespaced: true, Verbs: metav1.Verbs{"get"}}, nil, rulesByKey)
 
 	g.Expect(rulesByKey).To(BeEmpty())
@@ -1726,11 +1768,11 @@ func TestRRD_FilterResource_NormalizesVerbOrderForRuleGrouping(t *testing.T) {
 	}
 	rulesByKey := make(map[string]*rbacv1.PolicyRule)
 
-	rrdFilterResource(rrd, schema.GroupVersion{Version: "v1"},
+	rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Version: "v1"},
 		metav1.APIResource{Name: "pods", Namespaced: true, Verbs: metav1.Verbs{"list", "get"}},
 		nil,
 		rulesByKey)
-	rrdFilterResource(rrd, schema.GroupVersion{Version: "v1"},
+	rrdFilterResource(rrd, policy.CompileResourceRestrictions(rrd.Spec.RestrictedResources), schema.GroupVersion{Version: "v1"},
 		metav1.APIResource{Name: "services", Namespaced: true, Verbs: metav1.Verbs{"get", "list"}},
 		nil,
 		rulesByKey)
@@ -1932,6 +1974,56 @@ var _ = Describe("RestrictedRoleDefinition Controller", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: rrd.Name}, &updated)).To(Succeed())
 			Expect(updated.Status.RoleReconciled).To(BeTrue())
 			Expect(conditions.IsReady(&updated)).To(BeTrue())
+		})
+
+		It("should stall when the impersonated ServiceAccount may not write the role", func() {
+			Eventually(func() error {
+				_, err := resourceTracker.GetAPIResources()
+				return err
+			}, "30s", "1s").Should(Succeed())
+
+			suffix := time.Now().UnixNano()
+			pol := &authorizationv1alpha1.RBACPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("envtest-denied-policy-%d", suffix)},
+				Spec: authorizationv1alpha1.RBACPolicySpec{
+					AppliesTo:  authorizationv1alpha1.PolicyScope{Namespaces: []string{"*"}},
+					RoleLimits: &authorizationv1alpha1.RoleLimits{AllowClusterRoles: true},
+					Impersonation: &authorizationv1alpha1.ImpersonationConfig{
+						Enabled:           true,
+						ServiceAccountRef: &authorizationv1alpha1.SARef{Name: "rbac-applier", Namespace: "default"},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, pol)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, pol) }()
+
+			rrd = &authorizationv1alpha1.RestrictedRoleDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("envtest-denied-rrd-%d", suffix)},
+				Spec: authorizationv1alpha1.RestrictedRoleDefinitionSpec{
+					PolicyRef:  authorizationv1alpha1.RBACPolicyReference{Name: pol.Name},
+					TargetName: fmt.Sprintf("envtest-denied-role-%d", suffix),
+					TargetRole: authorizationv1alpha1.DefinitionClusterRole,
+				},
+			}
+			Expect(k8sClient.Create(ctx, rrd)).To(Succeed())
+
+			var err error
+			reconciler, err = NewRestrictedRoleDefinitionReconciler(
+				k8sClient, scheme.Scheme, recorder, resourceTracker)
+			Expect(err).NotTo(HaveOccurred())
+			reconciler.restConfig = cfg
+			reconciler.impersonatedClientFactory = func(*rest.Config, *runtime.Scheme, string) (client.Client, error) {
+				return deniedWritesClient{k8sClient}, nil
+			}
+
+			_, err = reconciler.Reconcile(ctrllog.IntoContext(ctx, logger), reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: rrd.Name},
+			})
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "got %v", err)
+
+			var updated authorizationv1alpha1.RestrictedRoleDefinition
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: rrd.Name}, &updated)).To(Succeed())
+			Expect(conditions.IsStalled(&updated)).To(BeTrue())
 		})
 
 		It("should stall and preserve an unowned target ClusterRole", func() {
